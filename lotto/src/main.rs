@@ -5,10 +5,11 @@ use std::env;
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::Path;
+use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
-use chrono::{Local, NaiveDate};
+use chrono::{FixedOffset, NaiveDate, Utc};
 use rand::Rng;
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
@@ -71,6 +72,7 @@ struct CliConfig {
     delay_min: f64,
     delay_max: f64,
     overwrite: bool,
+    fill_gaps: bool,
     max_consecutive_failures: usize,
     skip_fetch: bool,
     skip_train: bool,
@@ -86,6 +88,7 @@ impl Default for CliConfig {
             delay_min: 0.5,
             delay_max: 1.2,
             overwrite: false,
+            fill_gaps: false,
             max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
             skip_fetch: false,
             skip_train: false,
@@ -105,6 +108,7 @@ fn print_usage() {
            --delay-min <초>       요청 간 최소 대기 시간 (기본값: 0.5)\n\
            --delay-max <초>       요청 간 최대 대기 시간 (기본값: 1.2)\n\
            --overwrite            이미 CSV에 있는 회차도 다시 조회해 덮어쓰기\n\
+           --fill-gaps            1회차부터 종료 회차까지 중간 누락 회차도 모두 채우기\n\
            --max-failures <횟수>  연속 실패 시 안전 중단할 횟수 (기본값: {DEFAULT_MAX_CONSECUTIVE_FAILURES})\n\
            --skip-fetch           수집을 건너뛰고 기존 CSV로 바로 학습·예측 실행\n\
          \n\
@@ -114,6 +118,20 @@ fn print_usage() {
            --batch-size <N>       미니배치 크기 (기본값: {})\n\
            --patience <N>         EarlyStopping 대기 에포크 수 (기본값: {})\n\
            --val-ratio <F>        검증 데이터 비율 (0.0~0.5, 기본값: {})\n\
+           --lr <F>               초기 학습률 (> 0.0, 기본값: {})\n\
+           --dropout <F>          드롭아웃 비율 (0.0 이상 1.0 미만, 기본값: {})\n\
+           --weight-decay <F>     AdamW 가중치 감쇠 (0.0~1.0, 기본값: {})\n\
+           --grad-clip <F>        기울기 L2 norm 클리핑 한도 (0=끔, 기본값: {})\n\
+           --lr-patience <N>      ReduceLROnPlateau 대기 에포크 수 (0=끔, 기본값: {})\n\
+           --cv-folds <N>         워크-포워드 교차검증 fold 수 (0=끔, 2 이상 권장, 기본값: {})\n\
+           --ma-window <N>        이동평균 베이스라인 창 크기 (기본값: {})\n\
+           --temperature <F>      가중치 샘플링 온도 (> 0.0, 기본값: {})\n\
+           --sets <N>             가중치 추천 세트 수 (기본값: {})\n\
+           --seed <N>             재현 가능한 학습/추론 난수 시드\n\
+           --rich-features        확장 통계 피처(94차원: gap/홀짝/고저/합계/보너스) 사용\n\
+           --save-model <경로>    학습 완료된 최적 가중치 및 메타데이터 저장\n\
+           --load-model <경로>    저장된 모델 가중치 불러오기 (추가 학습 또는 추론)\n\
+           --predict-only         학습 없이 --load-model 가중치로 다음 회차만 추론\n\
            --svg <경로>           학습 곡선 SVG 저장 경로 (기본값: {})\n\
            --skip-train           수집만 하고 LSTM 학습·예측은 건너뛰기\n\
            -h, --help             도움말 출력",
@@ -122,6 +140,15 @@ fn print_usage() {
         lstm::DEFAULT_BATCH_SIZE,
         lstm::DEFAULT_PATIENCE,
         lstm::DEFAULT_VAL_RATIO,
+        lstm::LEARNING_RATE,
+        lstm::DROPOUT_RATE,
+        lstm::DEFAULT_WEIGHT_DECAY,
+        lstm::DEFAULT_GRAD_CLIP,
+        lstm::DEFAULT_LR_PATIENCE,
+        lstm::DEFAULT_CV_FOLDS,
+        lstm::DEFAULT_MA_WINDOW,
+        lstm::DEFAULT_TEMPERATURE,
+        lstm::DEFAULT_RECOMMEND_SETS,
         lstm::DEFAULT_SVG_PATH,
     );
 }
@@ -178,6 +205,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliConfig
                     .map_err(|_| format!("잘못된 --delay-max 값: {raw}"))?;
             }
             "--overwrite" => cfg.overwrite = true,
+            "--fill-gaps" => cfg.fill_gaps = true,
             "--max-failures" => {
                 let raw = iter
                     .next()
@@ -240,6 +268,134 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliConfig
                 }
                 cfg.lstm.val_ratio = v;
             }
+            "--lr" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--lr 뒤에 실수가 필요합니다.".to_string())?;
+                let v: f32 = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --lr 값: {raw}"))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err("--lr은 0.0보다 큰 유한한 숫자여야 합니다.".to_string());
+                }
+                cfg.lstm.lr = v;
+            }
+            "--dropout" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--dropout 뒤에 실수가 필요합니다.".to_string())?;
+                let v: f32 = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --dropout 값: {raw}"))?;
+                if !v.is_finite() || !(0.0..1.0).contains(&v) {
+                    return Err("--dropout은 0.0 이상 1.0 미만의 유한한 숫자여야 합니다.".to_string());
+                }
+                cfg.lstm.dropout = v;
+            }
+            "--weight-decay" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--weight-decay 뒤에 실수가 필요합니다.".to_string())?;
+                let v: f32 = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --weight-decay 값: {raw}"))?;
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err("--weight-decay는 0.0 이상 1.0 이하의 유한한 숫자여야 합니다.".to_string());
+                }
+                cfg.lstm.weight_decay = v;
+            }
+            "--grad-clip" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--grad-clip 뒤에 실수가 필요합니다.".to_string())?;
+                let v: f32 = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --grad-clip 값: {raw}"))?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err("--grad-clip은 0.0 이상의 유한한 숫자여야 합니다.".to_string());
+                }
+                cfg.lstm.grad_clip = v;
+            }
+            "--lr-patience" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--lr-patience 뒤에 정수가 필요합니다.".to_string())?;
+                let v: usize = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --lr-patience 값: {raw}"))?;
+                cfg.lstm.lr_patience = v;
+            }
+            "--cv-folds" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--cv-folds 뒤에 정수가 필요합니다.".to_string())?;
+                let v: usize = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --cv-folds 값: {raw}"))?;
+                if v == 1 {
+                    return Err("--cv-folds는 0(끔) 또는 2 이상이어야 합니다.".to_string());
+                }
+                cfg.lstm.cv_folds = v;
+            }
+            "--ma-window" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--ma-window 뒤에 정수가 필요합니다.".to_string())?;
+                let v: usize = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --ma-window 값: {raw}"))?;
+                if v == 0 {
+                    return Err("--ma-window는 1 이상이어야 합니다.".to_string());
+                }
+                cfg.lstm.ma_window = v;
+            }
+            "--temperature" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--temperature 뒤에 실수가 필요합니다.".to_string())?;
+                let v: f64 = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --temperature 값: {raw}"))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err("--temperature는 0.0보다 큰 유한한 숫자여야 합니다.".to_string());
+                }
+                cfg.lstm.temperature = v;
+            }
+            "--sets" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--sets 뒤에 정수가 필요합니다.".to_string())?;
+                let v: usize = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --sets 값: {raw}"))?;
+                if v == 0 {
+                    return Err("--sets는 1 이상이어야 합니다.".to_string());
+                }
+                cfg.lstm.recommend_sets = v;
+            }
+            "--seed" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--seed 뒤에 정수가 필요합니다.".to_string())?;
+                let v: u64 = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --seed 값: {raw}"))?;
+                cfg.lstm.seed = Some(v);
+            }
+            "--rich-features" => cfg.lstm.rich_features = true,
+            "--save-model" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "--save-model 뒤에 파일 경로가 필요합니다.".to_string())?;
+                cfg.lstm.save_model_path = Some(path);
+            }
+            "--load-model" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "--load-model 뒤에 파일 경로가 필요합니다.".to_string())?;
+                cfg.lstm.load_model_path = Some(path);
+            }
+            "--predict-only" => cfg.lstm.predict_only = true,
             "--svg" => {
                 cfg.lstm.svg_path = iter
                     .next()
@@ -251,8 +407,18 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliConfig
         }
     }
 
-    if cfg.delay_min < 0.0 || cfg.delay_max < cfg.delay_min {
-        return Err("대기 시간은 0 <= delay_min <= delay_max 이어야 합니다.".to_string());
+    if !cfg.delay_min.is_finite()
+        || !cfg.delay_max.is_finite()
+        || cfg.delay_min < 0.0
+        || cfg.delay_max < cfg.delay_min
+    {
+        return Err("대기 시간은 유한한 숫자이며 0 <= delay_min <= delay_max 이어야 합니다.".to_string());
+    }
+    if cfg.lstm.predict_only && cfg.lstm.load_model_path.is_none() {
+        return Err("--predict-only 옵션에는 --load-model <경로>가 필요합니다.".to_string());
+    }
+    if cfg.lstm.predict_only && cfg.skip_train {
+        return Err("--predict-only와 --skip-train은 함께 사용할 수 없습니다.".to_string());
     }
 
     Ok(Some(cfg))
@@ -304,7 +470,8 @@ fn get_estimated_round() -> u32 {
     let first_draw = NaiveDate::from_ymd_opt(2002, 12, 7)
         .and_then(|d| d.and_hms_opt(20, 45, 0))
         .expect("유효한 1회차 추첨 일시");
-    let now = Local::now().naive_local();
+    let kst = FixedOffset::east_opt(9 * 3600).expect("유효한 KST 오프셋");
+    let now = Utc::now().with_timezone(&kst).naive_local();
     if now < first_draw {
         return 1;
     }
@@ -457,15 +624,15 @@ fn load_existing_csv(file_path: &str) -> Result<BTreeMap<u32, LotteryRecord>, cs
 
     for result in reader.records() {
         let row = result?;
-        if row.len() < 8 {
-            continue;
-        }
-        let Ok(round) = row[0].trim().parse::<u32>() else {
+        let Some((round, parsed_numbers)) = lstm::parse_round_and_numbers(&row) else {
             continue;
         };
 
-        let numbers: Vec<String> = (1..=6).map(|i| row[i].trim().to_string()).collect();
-        let bonus = row[7].trim().to_string();
+        let numbers: Vec<String> = parsed_numbers.iter().map(u8::to_string).collect();
+        let bonus = row
+            .get(7)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
         let prizes: Vec<String> = (8..13)
             .map(|i| {
                 row.get(i)
@@ -494,23 +661,36 @@ fn write_to_csv_atomic(
     records: &BTreeMap<u32, LotteryRecord>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let tmp_path = format!("{file_path}.tmp");
-    let file = File::create(&tmp_path)?;
-    let mut writer = csv::Writer::from_writer(BufWriter::new(file));
-    writer.write_record(CSV_HEADER)?;
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let file = File::create(&tmp_path)?;
+        let mut writer = csv::Writer::from_writer(BufWriter::new(file));
+        writer.write_record(CSV_HEADER)?;
 
-    for record in records.values() {
-        let round = record.round.to_string();
-        let row = std::iter::once(round.as_str())
-            .chain(record.numbers.iter().map(String::as_str))
-            .chain(std::iter::once(record.bonus.as_str()))
-            .chain(record.prizes.iter().map(String::as_str));
-        writer.write_record(row)?;
+        for record in records.values() {
+            let round = record.round.to_string();
+            let row = std::iter::once(round.as_str())
+                .chain(record.numbers.iter().map(String::as_str))
+                .chain(std::iter::once(record.bonus.as_str()))
+                .chain(record.prizes.iter().map(String::as_str));
+            writer.write_record(row)?;
+        }
+
+        writer.flush()?;
+        let file = writer
+            .into_inner()
+            .map_err(|e| std::io::Error::other(e.to_string()))?
+            .into_inner()
+            .map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, file_path)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-
-    writer.flush()?;
-    drop(writer);
-    fs::rename(&tmp_path, file_path)?;
-    Ok(())
+    result
 }
 
 fn determine_round_range(
@@ -518,12 +698,17 @@ fn determine_round_range(
     latest_round: u32,
     start_override: Option<u32>,
     end_override: Option<u32>,
+    fill_gaps: bool,
 ) -> (u32, u32) {
     let start = start_override.unwrap_or_else(|| {
-        existing
-            .keys()
-            .next_back()
-            .map_or(1, |&max_round| max_round + 1)
+        if fill_gaps {
+            1
+        } else {
+            existing
+                .keys()
+                .next_back()
+                .map_or(1, |&max_round| max_round + 1)
+        }
     });
     let end = end_override.unwrap_or(latest_round);
     (start, end)
@@ -547,8 +732,13 @@ fn collect_lottery_data(cfg: &CliConfig) -> Result<usize, Box<dyn std::error::Er
     let last_round = get_last_round(&client);
     println!("최근 로또 추첨 회차: {last_round}회");
 
-    let (start_round, end_round) =
-        determine_round_range(&records, last_round, cfg.start_round, cfg.end_round);
+    let (start_round, end_round) = determine_round_range(
+        &records,
+        last_round,
+        cfg.start_round,
+        cfg.end_round,
+        cfg.fill_gaps,
+    );
 
     if start_round > end_round {
         println!(
@@ -644,48 +834,63 @@ fn collect_lottery_data(cfg: &CliConfig) -> Result<usize, Box<dyn std::error::Er
     Ok(records.len())
 }
 
-fn main() {
+fn main() -> ExitCode {
     let cfg = match parse_args(env::args().skip(1)) {
         Ok(Some(c)) => c,
-        Ok(None) => return,
+        Ok(None) => return ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("인자 오류: {e}");
-            return;
+            return ExitCode::FAILURE;
         }
     };
 
     // [단계 1] 동행복권 데이터 누적 수집
     let total_rows = if cfg.skip_fetch {
+        if !Path::new(&cfg.out_path).exists() {
+            eprintln!("데이터 파일을 찾을 수 없습니다: '{}'", cfg.out_path);
+            return ExitCode::FAILURE;
+        }
         println!("[수집 건너뜀] 기존 CSV('{}')로 바로 학습·예측을 진행합니다.", cfg.out_path);
-        load_existing_csv(&cfg.out_path).map(|m| m.len()).unwrap_or(0)
+        match load_existing_csv(&cfg.out_path) {
+            Ok(records) => records.len(),
+            Err(e) => {
+                eprintln!("CSV 파일 로드 중 오류 발생('{}'): {e}", cfg.out_path);
+                return ExitCode::FAILURE;
+            }
+        }
     } else {
         match collect_lottery_data(&cfg) {
             Ok(count) => count,
             Err(e) => {
                 eprintln!("데이터 수집 중 오류 발생: {e}");
-                return;
+                return ExitCode::FAILURE;
             }
         }
     };
 
     if cfg.skip_train {
         println!("[학습 건너뜀] --skip-train 옵션으로 LSTM 학습·예측을 생략합니다.");
-        return;
+        return ExitCode::SUCCESS;
     }
 
     // [단계 2] 수집된 CSV 기반 LSTM 학습 및 다음 회차 예측
-    let min_required = cfg.lstm.seq_len + 1;
-    if total_rows < min_required {
-        eprintln!(
-            "LSTM 학습을 건너뜁니다: seq_len={} 학습에는 최소 {min_required}개 회차가 필요합니다 (현재: {total_rows}건, 파일: '{}').",
-            cfg.lstm.seq_len, cfg.out_path
-        );
-        return;
+    if !cfg.lstm.predict_only {
+        let min_required = cfg.lstm.seq_len + 1;
+        if total_rows < min_required {
+            eprintln!(
+                "LSTM 학습을 건너뜁니다: seq_len={} 학습에는 최소 {min_required}개 회차가 필요합니다 (현재: {total_rows}건, 파일: '{}').",
+                cfg.lstm.seq_len, cfg.out_path
+            );
+            return ExitCode::FAILURE;
+        }
     }
 
     if let Err(e) = lstm::run_pipeline(&cfg.lstm) {
         eprintln!("LSTM 학습·예측 중 오류 발생: {e}");
+        return ExitCode::FAILURE;
     }
+
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -717,13 +922,26 @@ mod tests {
     #[test]
     fn round_range_resumes_from_max_existing_round() {
         let mut map = BTreeMap::new();
-        assert_eq!(determine_round_range(&map, 1200, None, None), (1, 1200));
+        assert_eq!(determine_round_range(&map, 1200, None, None, false), (1, 1200));
 
         map.insert(1254, sample_record(1254));
         map.insert(1255, sample_record(1255));
-        assert_eq!(determine_round_range(&map, 1257, None, None), (1256, 1257));
-        assert_eq!(determine_round_range(&map, 1255, None, None), (1256, 1255));
-        assert_eq!(determine_round_range(&map, 1257, Some(1), Some(10)), (1, 10));
+        assert_eq!(determine_round_range(&map, 1257, None, None, false), (1256, 1257));
+        assert_eq!(determine_round_range(&map, 1255, None, None, false), (1256, 1255));
+        assert_eq!(determine_round_range(&map, 1257, None, None, true), (1, 1257));
+        assert_eq!(determine_round_range(&map, 1257, Some(1), Some(10), false), (1, 10));
+    }
+
+    #[test]
+    fn parse_args_rejects_nan_delay_values() {
+        let nan_min = ["--delay-min", "NaN"].into_iter().map(String::from);
+        assert!(parse_args(nan_min).is_err());
+
+        let nan_max = ["--delay-max", "NaN"].into_iter().map(String::from);
+        assert!(parse_args(nan_max).is_err());
+
+        let inf_max = ["--delay-max", "inf"].into_iter().map(String::from);
+        assert!(parse_args(inf_max).is_err());
     }
 
     #[test]
@@ -761,6 +979,7 @@ mod tests {
             "--delay-max",
             "0.8",
             "--overwrite",
+            "--fill-gaps",
             "--max-failures",
             "3",
             "--skip-fetch",
@@ -774,6 +993,32 @@ mod tests {
             "10",
             "--val-ratio",
             "0.2",
+            "--lr",
+            "0.002",
+            "--dropout",
+            "0.3",
+            "--weight-decay",
+            "0.005",
+            "--grad-clip",
+            "1.5",
+            "--lr-patience",
+            "5",
+            "--cv-folds",
+            "4",
+            "--ma-window",
+            "15",
+            "--temperature",
+            "0.8",
+            "--sets",
+            "7",
+            "--seed",
+            "42",
+            "--rich-features",
+            "--save-model",
+            "m.bin",
+            "--load-model",
+            "m.bin",
+            "--predict-only",
             "--svg",
             "out.svg",
         ]
@@ -788,6 +1033,7 @@ mod tests {
         assert_eq!(cfg.delay_min, 0.2);
         assert_eq!(cfg.delay_max, 0.8);
         assert!(cfg.overwrite);
+        assert!(cfg.fill_gaps);
         assert_eq!(cfg.max_consecutive_failures, 3);
         assert!(cfg.skip_fetch);
         assert!(!cfg.skip_train);
@@ -796,6 +1042,51 @@ mod tests {
         assert_eq!(cfg.lstm.batch_size, 32);
         assert_eq!(cfg.lstm.patience, 10);
         assert_eq!(cfg.lstm.val_ratio, 0.2);
+        assert!((cfg.lstm.lr - 0.002).abs() < 1e-6);
+        assert!((cfg.lstm.dropout - 0.3).abs() < 1e-6);
+        assert!((cfg.lstm.weight_decay - 0.005).abs() < 1e-6);
+        assert!((cfg.lstm.grad_clip - 1.5).abs() < 1e-6);
+        assert_eq!(cfg.lstm.lr_patience, 5);
+        assert_eq!(cfg.lstm.cv_folds, 4);
+        assert_eq!(cfg.lstm.ma_window, 15);
+        assert!((cfg.lstm.temperature - 0.8).abs() < 1e-9);
+        assert_eq!(cfg.lstm.recommend_sets, 7);
+        assert_eq!(cfg.lstm.seed, Some(42));
+        assert!(cfg.lstm.rich_features);
+        assert_eq!(cfg.lstm.save_model_path.as_deref(), Some("m.bin"));
+        assert_eq!(cfg.lstm.load_model_path.as_deref(), Some("m.bin"));
+        assert!(cfg.lstm.predict_only);
         assert_eq!(cfg.lstm.svg_path, "out.svg");
+    }
+
+    #[test]
+    fn parse_args_rejects_predict_only_without_load_model() {
+        let args = ["--predict-only"].into_iter().map(String::from);
+        assert!(parse_args(args).is_err());
+
+        let conflict = ["--load-model", "m.bin", "--predict-only", "--skip-train"]
+            .into_iter()
+            .map(String::from);
+        assert!(parse_args(conflict).is_err());
+    }
+
+    #[test]
+    fn write_to_csv_atomic_cleans_tmp_on_failure() {
+        let dir_path = std::env::temp_dir().join(format!("lotto_dir_target_{}", std::process::id()));
+        let dir_str = dir_path.to_string_lossy().into_owned();
+        let tmp_path = format!("{dir_str}.tmp");
+        let _ = fs::remove_dir_all(&dir_path);
+        fs::create_dir_all(&dir_path).expect("create target dir");
+
+        let mut records = BTreeMap::new();
+        records.insert(1, sample_record(1));
+
+        let res = write_to_csv_atomic(&dir_str, &records);
+        let tmp_exists = Path::new(&tmp_path).exists();
+        let _ = fs::remove_dir_all(&dir_path);
+        let _ = fs::remove_file(&tmp_path);
+
+        assert!(res.is_err(), "renaming file onto directory should fail");
+        assert!(!tmp_exists, "temporary file must be cleaned up on failure");
     }
 }

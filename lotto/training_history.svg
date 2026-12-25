@@ -3,30 +3,30 @@
 <text x="345.0" y="444.0" text-anchor="middle" font-size="12" fill="#333">에포크(Epoch)</text>
 <text transform="translate(20.0,225.0) rotate(-90)" text-anchor="middle" font-size="12" fill="#333">이진 교차 엔트로피 손실</text>
 <line x1="74.0" y1="402.0" x2="616.0" y2="402.0" stroke="#d0d7de" stroke-dasharray="4,4"/>
-<text x="66.0" y="406.0" text-anchor="end" font-size="11" fill="#555">0.346</text>
+<text x="66.0" y="406.0" text-anchor="end" font-size="11" fill="#555">0.366</text>
 <line x1="74.0" y1="313.5" x2="616.0" y2="313.5" stroke="#d0d7de" stroke-dasharray="4,4"/>
-<text x="66.0" y="317.5" text-anchor="end" font-size="11" fill="#555">0.387</text>
+<text x="66.0" y="317.5" text-anchor="end" font-size="11" fill="#555">0.377</text>
 <line x1="74.0" y1="225.0" x2="616.0" y2="225.0" stroke="#d0d7de" stroke-dasharray="4,4"/>
-<text x="66.0" y="229.0" text-anchor="end" font-size="11" fill="#555">0.428</text>
+<text x="66.0" y="229.0" text-anchor="end" font-size="11" fill="#555">0.387</text>
 <line x1="74.0" y1="136.5" x2="616.0" y2="136.5" stroke="#d0d7de" stroke-dasharray="4,4"/>
-<text x="66.0" y="140.5" text-anchor="end" font-size="11" fill="#555">0.469</text>
+<text x="66.0" y="140.5" text-anchor="end" font-size="11" fill="#555">0.398</text>
 <line x1="74.0" y1="48.0" x2="616.0" y2="48.0" stroke="#d0d7de" stroke-dasharray="4,4"/>
-<text x="66.0" y="52.0" text-anchor="end" font-size="11" fill="#555">0.511</text>
+<text x="66.0" y="52.0" text-anchor="end" font-size="11" fill="#555">0.409</text>
 <line x1="74.0" y1="48.0" x2="74.0" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
 <text x="74.0" y="420.0" text-anchor="middle" font-size="11" fill="#555">1</text>
-<line x1="182.4" y1="48.0" x2="182.4" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
-<text x="182.4" y="420.0" text-anchor="middle" font-size="11" fill="#555">7</text>
-<line x1="290.8" y1="48.0" x2="290.8" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
-<text x="290.8" y="420.0" text-anchor="middle" font-size="11" fill="#555">13</text>
-<line x1="399.2" y1="48.0" x2="399.2" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
-<text x="399.2" y="420.0" text-anchor="middle" font-size="11" fill="#555">19</text>
-<line x1="507.6" y1="48.0" x2="507.6" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
-<text x="507.6" y="420.0" text-anchor="middle" font-size="11" fill="#555">25</text>
+<line x1="172.5" y1="48.0" x2="172.5" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
+<text x="172.5" y="420.0" text-anchor="middle" font-size="11" fill="#555">5</text>
+<line x1="271.1" y1="48.0" x2="271.1" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
+<text x="271.1" y="420.0" text-anchor="middle" font-size="11" fill="#555">9</text>
+<line x1="394.3" y1="48.0" x2="394.3" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
+<text x="394.3" y="420.0" text-anchor="middle" font-size="11" fill="#555">14</text>
+<line x1="492.8" y1="48.0" x2="492.8" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
+<text x="492.8" y="420.0" text-anchor="middle" font-size="11" fill="#555">18</text>
 <line x1="616.0" y1="48.0" x2="616.0" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
-<text x="616.0" y="420.0" text-anchor="middle" font-size="11" fill="#555">31</text>
+<text x="616.0" y="420.0" text-anchor="middle" font-size="11" fill="#555">23</text>
 <rect x="74.0" y="48.0" width="542.0" height="354.0" fill="none" stroke="#444" stroke-width="1.2"/>
-<polyline fill="none" stroke="#1d4ed8" stroke-width="2" points="74.00,72.41 92.07,281.92 110.13,286.75 128.20,292.20 146.27,292.36 164.33,293.99 182.40,292.97 200.47,297.12 218.53,299.43 236.60,302.08 254.67,303.67 272.73,305.43 290.80,304.52 308.87,309.90 326.93,312.00 345.00,317.50 363.07,318.79 381.13,319.74 399.20,326.29 417.27,330.12 435.33,334.68 453.40,335.73 471.47,341.39 489.53,346.86 507.60,350.32 525.67,355.49 543.73,358.19 561.80,362.60 579.87,368.77 597.93,372.42 616.00,377.59"/>
-<polyline fill="none" stroke="#dc2626" stroke-width="2" stroke-dasharray="6,4" points="74.00,294.80 92.07,297.22 110.13,298.30 128.20,298.33 146.27,298.71 164.33,298.53 182.40,298.15 200.47,298.48 218.53,297.63 236.60,297.69 254.67,298.79 272.73,297.82 290.80,298.63 308.87,295.98 326.93,297.30 345.00,298.36 363.07,295.57 381.13,296.75 399.20,294.78 417.27,295.12 435.33,291.84 453.40,290.41 471.47,289.57 489.53,289.67 507.60,287.71 525.67,285.67 543.73,280.79 561.80,280.33 579.87,282.79 597.93,279.07 616.00,279.53"/>
+<polyline fill="none" stroke="#1d4ed8" stroke-width="2" points="74.00,176.75 98.64,182.31 123.27,189.37 147.91,193.62 172.55,196.19 197.18,207.58 221.82,213.63 246.45,212.97 271.09,221.89 295.73,231.03 320.36,234.10 345.00,245.08 369.64,244.18 394.27,252.36 418.91,261.31 443.55,266.18 468.18,273.64 492.82,285.67 517.45,284.97 542.09,294.42 566.73,303.62 591.36,308.08 616.00,318.16"/>
+<polyline fill="none" stroke="#dc2626" stroke-width="2" stroke-dasharray="6,4" points="74.00,178.89 98.64,178.97 123.27,180.72 147.91,176.90 172.55,178.26 197.18,177.85 221.82,176.78 246.45,174.50 271.09,174.24 295.73,171.19 320.36,169.17 345.00,166.57 369.64,166.01 394.27,161.51 418.91,160.57 443.55,157.34 468.18,154.33 492.82,151.38 517.45,146.60 542.09,144.01 566.73,135.76 591.36,133.65 616.00,131.84"/>
 <rect x="426.0" y="62.0" width="180" height="46.0" fill="white" fill-opacity="0.9" stroke="#ccc" rx="4"/>
 <line x1="436.0" y1="76.0" x2="460.0" y2="76.0" stroke="#1d4ed8" stroke-width="2"/>
 <text x="466.0" y="80.0" font-size="11" fill="#222">훈련 손실 (Train Loss)</text>
@@ -36,32 +36,32 @@
 <text x="985.0" y="444.0" text-anchor="middle" font-size="12" fill="#333">에포크(Epoch)</text>
 <text transform="translate(660.0,225.0) rotate(-90)" text-anchor="middle" font-size="12" fill="#333">맞힌 번호 / 예측 번호 6개</text>
 <line x1="714.0" y1="402.0" x2="1256.0" y2="402.0" stroke="#d0d7de" stroke-dasharray="4,4"/>
-<text x="706.0" y="406.0" text-anchor="end" font-size="11" fill="#555">0.104</text>
+<text x="706.0" y="406.0" text-anchor="end" font-size="11" fill="#555">0.123</text>
 <line x1="714.0" y1="313.5" x2="1256.0" y2="313.5" stroke="#d0d7de" stroke-dasharray="4,4"/>
-<text x="706.0" y="317.5" text-anchor="end" font-size="11" fill="#555">0.164</text>
+<text x="706.0" y="317.5" text-anchor="end" font-size="11" fill="#555">0.162</text>
 <line x1="714.0" y1="225.0" x2="1256.0" y2="225.0" stroke="#d0d7de" stroke-dasharray="4,4"/>
-<text x="706.0" y="229.0" text-anchor="end" font-size="11" fill="#555">0.224</text>
+<text x="706.0" y="229.0" text-anchor="end" font-size="11" fill="#555">0.201</text>
 <line x1="714.0" y1="136.5" x2="1256.0" y2="136.5" stroke="#d0d7de" stroke-dasharray="4,4"/>
-<text x="706.0" y="140.5" text-anchor="end" font-size="11" fill="#555">0.284</text>
+<text x="706.0" y="140.5" text-anchor="end" font-size="11" fill="#555">0.240</text>
 <line x1="714.0" y1="48.0" x2="1256.0" y2="48.0" stroke="#d0d7de" stroke-dasharray="4,4"/>
-<text x="706.0" y="52.0" text-anchor="end" font-size="11" fill="#555">0.344</text>
-<line x1="714.0" y1="358.8" x2="1256.0" y2="358.8" stroke="#d97706" stroke-width="1.5" stroke-dasharray="3,4"/>
-<text x="1252.0" y="354.8" text-anchor="end" font-size="10" fill="#b45309">무작위 기준 13.33%</text>
+<text x="706.0" y="52.0" text-anchor="end" font-size="11" fill="#555">0.279</text>
+<line x1="714.0" y1="377.6" x2="1256.0" y2="377.6" stroke="#d97706" stroke-width="1.5" stroke-dasharray="3,4"/>
+<text x="1252.0" y="373.6" text-anchor="end" font-size="10" fill="#b45309">무작위 기준 13.33%</text>
 <line x1="714.0" y1="48.0" x2="714.0" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
 <text x="714.0" y="420.0" text-anchor="middle" font-size="11" fill="#555">1</text>
-<line x1="822.4" y1="48.0" x2="822.4" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
-<text x="822.4" y="420.0" text-anchor="middle" font-size="11" fill="#555">7</text>
-<line x1="930.8" y1="48.0" x2="930.8" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
-<text x="930.8" y="420.0" text-anchor="middle" font-size="11" fill="#555">13</text>
-<line x1="1039.2" y1="48.0" x2="1039.2" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
-<text x="1039.2" y="420.0" text-anchor="middle" font-size="11" fill="#555">19</text>
-<line x1="1147.6" y1="48.0" x2="1147.6" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
-<text x="1147.6" y="420.0" text-anchor="middle" font-size="11" fill="#555">25</text>
+<line x1="812.5" y1="48.0" x2="812.5" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
+<text x="812.5" y="420.0" text-anchor="middle" font-size="11" fill="#555">5</text>
+<line x1="911.1" y1="48.0" x2="911.1" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
+<text x="911.1" y="420.0" text-anchor="middle" font-size="11" fill="#555">9</text>
+<line x1="1034.3" y1="48.0" x2="1034.3" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
+<text x="1034.3" y="420.0" text-anchor="middle" font-size="11" fill="#555">14</text>
+<line x1="1132.8" y1="48.0" x2="1132.8" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
+<text x="1132.8" y="420.0" text-anchor="middle" font-size="11" fill="#555">18</text>
 <line x1="1256.0" y1="48.0" x2="1256.0" y2="402.0" stroke="#eef1f4" stroke-dasharray="4,4"/>
-<text x="1256.0" y="420.0" text-anchor="middle" font-size="11" fill="#555">31</text>
+<text x="1256.0" y="420.0" text-anchor="middle" font-size="11" fill="#555">23</text>
 <rect x="714.0" y="48.0" width="542.0" height="354.0" fill="none" stroke="#444" stroke-width="1.2"/>
-<polyline fill="none" stroke="#1d4ed8" stroke-width="2" points="714.00,371.40 732.07,341.68 750.13,352.54 768.20,332.53 786.27,333.10 804.33,323.95 822.40,328.53 840.47,310.23 858.53,299.37 876.60,306.23 894.67,301.09 912.73,279.93 930.80,285.08 948.87,267.36 966.93,265.64 985.00,241.63 1003.07,230.20 1021.13,231.34 1039.20,214.76 1057.27,197.04 1075.33,177.60 1093.40,167.31 1111.47,173.60 1129.53,149.02 1147.60,137.01 1165.67,123.87 1183.73,125.01 1201.80,98.71 1219.87,86.71 1237.93,72.41 1256.00,80.99"/>
-<polyline fill="none" stroke="#dc2626" stroke-width="2" stroke-dasharray="6,4" points="714.00,329.07 732.07,354.94 750.13,364.65 768.20,342.01 786.27,348.48 804.33,367.88 822.40,364.65 840.47,377.59 858.53,338.77 876.60,348.48 894.67,335.54 912.73,367.88 930.80,325.83 948.87,364.65 966.93,345.24 985.00,345.24 1003.07,303.19 1021.13,351.71 1039.20,309.66 1057.27,345.24 1075.33,319.37 1093.40,325.83 1111.47,329.07 1129.53,354.94 1147.60,354.94 1165.67,348.48 1183.73,348.48 1201.80,345.24 1219.87,325.83 1237.93,325.83 1256.00,345.24"/>
+<polyline fill="none" stroke="#1d4ed8" stroke-width="2" points="714.00,309.29 738.64,295.63 763.27,282.76 787.91,283.54 812.55,265.98 837.18,264.41 861.82,255.83 886.45,252.32 911.09,221.88 935.73,196.12 960.36,210.56 985.00,185.19 1009.64,193.00 1034.27,167.24 1058.91,163.73 1083.55,155.93 1108.18,139.54 1132.82,139.54 1157.45,127.83 1182.09,121.19 1206.73,112.61 1231.36,72.41 1256.00,84.12"/>
+<polyline fill="none" stroke="#dc2626" stroke-width="2" stroke-dasharray="6,4" points="714.00,350.72 738.64,339.71 763.27,341.91 787.91,355.12 812.55,355.12 837.18,326.49 861.82,346.31 886.45,341.91 911.09,346.31 935.73,357.33 960.36,350.72 985.00,344.11 1009.64,339.71 1034.27,350.72 1058.91,344.11 1083.55,339.71 1108.18,352.92 1132.82,337.50 1157.45,339.71 1182.09,357.33 1206.73,359.53 1231.36,337.50 1256.00,333.10"/>
 <rect x="1066.0" y="62.0" width="180" height="46.0" fill="white" fill-opacity="0.9" stroke="#ccc" rx="4"/>
 <line x1="1076.0" y1="76.0" x2="1100.0" y2="76.0" stroke="#1d4ed8" stroke-width="2"/>
 <text x="1106.0" y="80.0" font-size="11" fill="#222">훈련 TOP 6 적중률</text>
