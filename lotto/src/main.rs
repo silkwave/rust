@@ -1,3 +1,10 @@
+mod lstm;
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs::{self, File};
+use std::io::BufWriter;
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
@@ -5,16 +12,38 @@ use chrono::{Local, NaiveDate};
 use rand::Rng;
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
-use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONNECTION, CONTENT_TYPE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, ACCEPT_LANGUAGE, CONNECTION, CONTENT_TYPE, HeaderMap, HeaderValue, REFERER, USER_AGENT,
+};
 use reqwest::redirect::Policy;
 use serde_json::Value;
 use thiserror::Error;
 
+use lstm::LstmConfig;
+
 const RESULT_PAGE: &str = "https://www.dhlottery.co.kr/lt645/result";
 const BASE_URL: &str = "https://www.dhlottery.co.kr/lt645/selectPstLt645Info.do";
-const CSV_PATH: &str = "2020-1-25-keras_lstm_lotto_v895_data.csv";
+const DEFAULT_CSV_PATH: &str = "lotto.csv";
 const MAX_RETRIES: u32 = 4;
+const SAVE_EVERY: usize = 10;
+const DEFAULT_MAX_CONSECUTIVE_FAILURES: usize = 5;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+const CSV_HEADER: [&str; 13] = [
+    "회차",
+    "1등번호",
+    "2등번호",
+    "3등번호",
+    "4등번호",
+    "5등번호",
+    "6등번호",
+    "보너스",
+    "1등당첨금액",
+    "2등당첨금액",
+    "3등당첨금액",
+    "4등당첨금액",
+    "5등당첨금액",
+];
 
 /// 동행복권에 의해 차단(errorPage)되었거나 정상 응답이 아닌 경우의 오류
 #[derive(Debug, Error)]
@@ -27,6 +56,7 @@ enum FetchError {
     Json(#[from] serde_json::Error),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct LotteryRecord {
     round: u32,
     numbers: Vec<String>,
@@ -34,7 +64,200 @@ struct LotteryRecord {
     prizes: Vec<String>,
 }
 
-/// 동행복권 서버 접속용 HTTP 클라이언트(세션 쿠키 및 기본 헤더) 생성
+struct CliConfig {
+    out_path: String,
+    start_round: Option<u32>,
+    end_round: Option<u32>,
+    delay_min: f64,
+    delay_max: f64,
+    overwrite: bool,
+    max_consecutive_failures: usize,
+    skip_fetch: bool,
+    skip_train: bool,
+    lstm: LstmConfig,
+}
+
+impl Default for CliConfig {
+    fn default() -> Self {
+        Self {
+            out_path: DEFAULT_CSV_PATH.to_string(),
+            start_round: None,
+            end_round: None,
+            delay_min: 0.5,
+            delay_max: 1.2,
+            overwrite: false,
+            max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
+            skip_fetch: false,
+            skip_train: false,
+            lstm: LstmConfig::with_csv(DEFAULT_CSV_PATH.to_string()),
+        }
+    }
+}
+
+fn print_usage() {
+    println!(
+        "사용법: cargo run --release -- [옵션]\n\
+         \n\
+         [수집 옵션]\n\
+           --out <경로>           저장/학습할 CSV 파일 경로 (기본값: {DEFAULT_CSV_PATH})\n\
+           --start <회차>         수집 시작 회차 (기본값: 기존 CSV 최신 회차 + 1, 없으면 1)\n\
+           --end <회차>           수집 종료 회차 (기본값: API 최신 회차)\n\
+           --delay-min <초>       요청 간 최소 대기 시간 (기본값: 0.5)\n\
+           --delay-max <초>       요청 간 최대 대기 시간 (기본값: 1.2)\n\
+           --overwrite            이미 CSV에 있는 회차도 다시 조회해 덮어쓰기\n\
+           --max-failures <횟수>  연속 실패 시 안전 중단할 횟수 (기본값: {DEFAULT_MAX_CONSECUTIVE_FAILURES})\n\
+           --skip-fetch           수집을 건너뛰고 기존 CSV로 바로 학습·예측 실행\n\
+         \n\
+         [LSTM 학습·예측 옵션]\n\
+           --seq-len <N>          입력으로 사용할 연속 회차 수 (기본값: {})\n\
+           --epochs <N>           최대 학습 에포크 수 (기본값: {})\n\
+           --batch-size <N>       미니배치 크기 (기본값: {})\n\
+           --patience <N>         EarlyStopping 대기 에포크 수 (기본값: {})\n\
+           --val-ratio <F>        검증 데이터 비율 (0.0~0.5, 기본값: {})\n\
+           --svg <경로>           학습 곡선 SVG 저장 경로 (기본값: {})\n\
+           --skip-train           수집만 하고 LSTM 학습·예측은 건너뛰기\n\
+           -h, --help             도움말 출력",
+        lstm::DEFAULT_SEQ_LEN,
+        lstm::DEFAULT_EPOCHS,
+        lstm::DEFAULT_BATCH_SIZE,
+        lstm::DEFAULT_PATIENCE,
+        lstm::DEFAULT_VAL_RATIO,
+        lstm::DEFAULT_SVG_PATH,
+    );
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliConfig>, String> {
+    let mut cfg = CliConfig::default();
+    let mut iter = args.into_iter();
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(None);
+            }
+            "--out" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "--out 뒤에 파일 경로가 필요합니다.".to_string())?;
+                cfg.lstm.csv_path = path.clone();
+                cfg.out_path = path;
+            }
+            "--start" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--start 뒤에 회차 번호가 필요합니다.".to_string())?;
+                let v: u32 = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --start 값: {raw}"))?;
+                cfg.start_round = Some(v.max(1));
+            }
+            "--end" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--end 뒤에 회차 번호가 필요합니다.".to_string())?;
+                let v: u32 = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --end 값: {raw}"))?;
+                cfg.end_round = Some(v.max(1));
+            }
+            "--delay-min" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--delay-min 뒤에 초 단위 숫자가 필요합니다.".to_string())?;
+                cfg.delay_min = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --delay-min 값: {raw}"))?;
+            }
+            "--delay-max" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--delay-max 뒤에 초 단위 숫자가 필요합니다.".to_string())?;
+                cfg.delay_max = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --delay-max 값: {raw}"))?;
+            }
+            "--overwrite" => cfg.overwrite = true,
+            "--max-failures" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--max-failures 뒤에 정수가 필요합니다.".to_string())?;
+                let v: usize = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --max-failures 값: {raw}"))?;
+                cfg.max_consecutive_failures = v.max(1);
+            }
+            "--skip-fetch" => cfg.skip_fetch = true,
+            "--skip-train" => cfg.skip_train = true,
+            "--seq-len" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--seq-len 뒤에 정수가 필요합니다.".to_string())?;
+                let v: usize = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --seq-len 값: {raw}"))?;
+                if v == 0 {
+                    return Err("--seq-len은 1 이상이어야 합니다.".to_string());
+                }
+                cfg.lstm.seq_len = v;
+            }
+            "--epochs" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--epochs 뒤에 정수가 필요합니다.".to_string())?;
+                let v: usize = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --epochs 값: {raw}"))?;
+                cfg.lstm.epochs = v.max(1);
+            }
+            "--batch-size" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--batch-size 뒤에 정수가 필요합니다.".to_string())?;
+                let v: usize = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --batch-size 값: {raw}"))?;
+                cfg.lstm.batch_size = v.max(1);
+            }
+            "--patience" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--patience 뒤에 정수가 필요합니다.".to_string())?;
+                let v: usize = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --patience 값: {raw}"))?;
+                cfg.lstm.patience = v.max(1);
+            }
+            "--val-ratio" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--val-ratio 뒤에 실수가 필요합니다.".to_string())?;
+                let v: f64 = raw
+                    .parse()
+                    .map_err(|_| format!("잘못된 --val-ratio 값: {raw}"))?;
+                if !(0.0..=0.5).contains(&v) {
+                    return Err("--val-ratio는 0.0 이상 0.5 이하이어야 합니다.".to_string());
+                }
+                cfg.lstm.val_ratio = v;
+            }
+            "--svg" => {
+                cfg.lstm.svg_path = iter
+                    .next()
+                    .ok_or_else(|| "--svg 뒤에 파일 경로가 필요합니다.".to_string())?;
+            }
+            other => {
+                return Err(format!("알 수 없는 옵션: {other} (--help 참고)"));
+            }
+        }
+    }
+
+    if cfg.delay_min < 0.0 || cfg.delay_max < cfg.delay_min {
+        return Err("대기 시간은 0 <= delay_min <= delay_max 이어야 합니다.".to_string());
+    }
+
+    Ok(Some(cfg))
+}
+
 fn build_client() -> Result<Client, reqwest::Error> {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -62,7 +285,6 @@ fn build_client() -> Result<Client, reqwest::Error> {
         .build()
 }
 
-/// API 호출 전에 결과 페이지를 먼저 열어 세션 쿠키(JSESSIONID 등)를 발급받는다.
 fn warm_up(client: &Client) {
     match client.get(RESULT_PAGE).send() {
         Ok(resp) => {
@@ -78,7 +300,6 @@ fn warm_up(client: &Client) {
     }
 }
 
-/// 로또 1회차(2002-12-07 20:45)를 기준으로 현재 시점의 예상 최신 회차를 계산한다.
 fn get_estimated_round() -> u32 {
     let first_draw = NaiveDate::from_ymd_opt(2002, 12, 7)
         .and_then(|d| d.and_hms_opt(20, 45, 0))
@@ -91,7 +312,6 @@ fn get_estimated_round() -> u32 {
     (1 + weeks) as u32
 }
 
-/// 단일 GET 요청을 수행하고 차단/비정상 응답 여부를 검사한 뒤 JSON으로 파싱한다.
 fn fetch_json_once(client: &Client, url: &str) -> Result<Value, FetchError> {
     let resp = client
         .get(url)
@@ -128,7 +348,6 @@ fn fetch_json_once(client: &Client, url: &str) -> Result<Value, FetchError> {
     Ok(serde_json::from_str(&body)?)
 }
 
-/// 짧은 시간 반복 요청 시 errorPage로 차단되므로 지수 백오프로 재시도한다.
 fn request_with_retry(client: &Client, url: &str, max_retries: u32) -> Option<Value> {
     let mut rng = rand::thread_rng();
     for attempt in 1..=max_retries {
@@ -149,7 +368,6 @@ fn request_with_retry(client: &Client, url: &str, max_retries: u32) -> Option<Va
     None
 }
 
-/// JSON 값(숫자 또는 문자열)을 따옴표 없는 문자열로 변환한다.
 fn value_to_string(value: &Value) -> Option<String> {
     match value {
         Value::String(s) => Some(s.clone()),
@@ -158,7 +376,6 @@ fn value_to_string(value: &Value) -> Option<String> {
     }
 }
 
-/// 개편된 동행복권 API에서 최신 로또 회차 번호를 가져온다 (차단 시 날짜 기준 자동 계산).
 fn get_last_round(client: &Client) -> u32 {
     if let Some(data) = request_with_retry(client, BASE_URL, MAX_RETRIES) {
         let last_round = data
@@ -183,7 +400,6 @@ fn get_last_round(client: &Client) -> u32 {
     estimated
 }
 
-/// 특정 회차의 당첨번호와 1~5등 당첨금 정보를 가져온다.
 fn get_lottery_info(client: &Client, round_number: u32) -> Option<LotteryRecord> {
     let url = format!("{BASE_URL}?srchLtEpsd={round_number}");
     let Some(data) = request_with_retry(client, &url, MAX_RETRIES) else {
@@ -202,10 +418,7 @@ fn get_lottery_info(client: &Client, round_number: u32) -> Option<LotteryRecord>
     };
 
     let numbers: Option<Vec<String>> = (1..=6)
-        .map(|i| {
-            item.get(format!("tm{i}WnNo"))
-                .and_then(value_to_string)
-        })
+        .map(|i| item.get(format!("tm{i}WnNo")).and_then(value_to_string))
         .collect();
 
     let bonus = item.get("bnsWnNo").and_then(value_to_string);
@@ -231,26 +444,61 @@ fn get_lottery_info(client: &Client, round_number: u32) -> Option<LotteryRecord>
     })
 }
 
-/// 수집한 데이터를 UTF-8 CSV 파일로 저장한다.
-fn write_to_csv(file_path: &str, data: &[LotteryRecord]) -> Result<(), csv::Error> {
-    let mut writer = csv::Writer::from_path(file_path)?;
-    writer.write_record([
-        "회차",
-        "1등번호",
-        "2등번호",
-        "3등번호",
-        "4등번호",
-        "5등번호",
-        "6등번호",
-        "보너스",
-        "1등당첨금액",
-        "2등당첨금액",
-        "3등당첨금액",
-        "4등당첨금액",
-        "5등당첨금액",
-    ])?;
+fn load_existing_csv(file_path: &str) -> Result<BTreeMap<u32, LotteryRecord>, csv::Error> {
+    let mut records = BTreeMap::new();
+    if !Path::new(file_path).exists() {
+        return Ok(records);
+    }
 
-    for record in data {
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_path(file_path)?;
+
+    for result in reader.records() {
+        let row = result?;
+        if row.len() < 8 {
+            continue;
+        }
+        let Ok(round) = row[0].trim().parse::<u32>() else {
+            continue;
+        };
+
+        let numbers: Vec<String> = (1..=6).map(|i| row[i].trim().to_string()).collect();
+        let bonus = row[7].trim().to_string();
+        let prizes: Vec<String> = (8..13)
+            .map(|i| {
+                row.get(i)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "0".to_string())
+            })
+            .collect();
+
+        records.insert(
+            round,
+            LotteryRecord {
+                round,
+                numbers,
+                bonus,
+                prizes,
+            },
+        );
+    }
+
+    Ok(records)
+}
+
+fn write_to_csv_atomic(
+    file_path: &str,
+    records: &BTreeMap<u32, LotteryRecord>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp_path = format!("{file_path}.tmp");
+    let file = File::create(&tmp_path)?;
+    let mut writer = csv::Writer::from_writer(BufWriter::new(file));
+    writer.write_record(CSV_HEADER)?;
+
+    for record in records.values() {
         let round = record.round.to_string();
         let row = std::iter::once(round.as_str())
             .chain(record.numbers.iter().map(String::as_str))
@@ -260,61 +508,294 @@ fn write_to_csv(file_path: &str, data: &[LotteryRecord]) -> Result<(), csv::Erro
     }
 
     writer.flush()?;
-    println!(
-        "총 {}건의 데이터를 '{file_path}' 파일에 저장했습니다.",
-        data.len()
-    );
+    drop(writer);
+    fs::rename(&tmp_path, file_path)?;
     Ok(())
 }
 
-fn main() {
-    let client = match build_client() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("HTTP 클라이언트 생성 실패: {e}");
-            return;
-        }
-    };
+fn determine_round_range(
+    existing: &BTreeMap<u32, LotteryRecord>,
+    latest_round: u32,
+    start_override: Option<u32>,
+    end_override: Option<u32>,
+) -> (u32, u32) {
+    let start = start_override.unwrap_or_else(|| {
+        existing
+            .keys()
+            .next_back()
+            .map_or(1, |&max_round| max_round + 1)
+    });
+    let end = end_override.unwrap_or(latest_round);
+    (start, end)
+}
 
+fn collect_lottery_data(cfg: &CliConfig) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut records = load_existing_csv(&cfg.out_path)?;
+
+    if !records.is_empty() {
+        let min_r = records.keys().next().copied().unwrap_or(0);
+        let max_r = records.keys().next_back().copied().unwrap_or(0);
+        println!(
+            "기존 파일 '{}'에서 {}건 로드 완료 ({min_r}회 ~ {max_r}회)",
+            cfg.out_path,
+            records.len()
+        );
+    }
+
+    let client = build_client()?;
     warm_up(&client);
     let last_round = get_last_round(&client);
     println!("최근 로또 추첨 회차: {last_round}회");
 
-    let start_round = last_round.saturating_sub(1).max(1);
-    let end_round = last_round;
-    println!("{start_round}회부터 {end_round}회까지 데이터 수집을 시작합니다...");
+    let (start_round, end_round) =
+        determine_round_range(&records, last_round, cfg.start_round, cfg.end_round);
+
+    if start_round > end_round {
+        println!(
+            "이미 최신 회차({end_round}회)까지 모두 저장되어 있습니다. (총 {}건)",
+            records.len()
+        );
+        return Ok(records.len());
+    }
+
+    let target_rounds: Vec<u32> = (start_round..=end_round)
+        .filter(|r| cfg.overwrite || !records.contains_key(r))
+        .collect();
+
+    if target_rounds.is_empty() {
+        println!(
+            "{start_round}회~{end_round}회 데이터가 이미 모두 존재합니다. (다시 조회하려면 --overwrite 사용)"
+        );
+        return Ok(records.len());
+    }
+
+    println!(
+        "{start_round}회부터 {end_round}회까지 누락 회차 {}건 수집을 시작합니다... (저장 위치: '{}')",
+        target_rounds.len(),
+        cfg.out_path
+    );
 
     let mut rng = rand::thread_rng();
-    let mut data = Vec::new();
+    let mut fetched_count = 0_usize;
+    let mut failed_count = 0_usize;
+    let mut consecutive_failures = 0_usize;
 
-    for round in start_round..=end_round {
+    for (idx, round) in target_rounds.iter().copied().enumerate() {
         if let Some(record) = get_lottery_info(&client, round) {
             println!(
-                "[{}회] 당첨번호: {:?} + 보너스: {} 수집 완료",
-                record.round, record.numbers, record.bonus
+                "[{}회] ({}/{}) 당첨번호: {:?} + 보너스: {} 수집 완료",
+                record.round,
+                idx + 1,
+                target_rounds.len(),
+                record.numbers,
+                record.bonus
             );
-            data.push(record);
+            records.insert(record.round, record);
+            fetched_count += 1;
+            consecutive_failures = 0;
+
+            if fetched_count.is_multiple_of(SAVE_EVERY) {
+                if let Err(e) = write_to_csv_atomic(&cfg.out_path, &records) {
+                    eprintln!("중간 저장 실패: {e}");
+                } else {
+                    println!(
+                        "  -> 중간 저장 완료: 총 {}건 ('{}')",
+                        records.len(),
+                        cfg.out_path
+                    );
+                }
+            }
         } else {
             println!("[{round}회] 데이터 수집 실패");
+            failed_count += 1;
+            consecutive_failures += 1;
+
+            if consecutive_failures >= cfg.max_consecutive_failures {
+                println!(
+                    "연속 {consecutive_failures}회 실패하여 안전하게 중단합니다. 지금까지 수집한 데이터를 저장합니다."
+                );
+                break;
+            }
         }
 
-        thread::sleep(Duration::from_secs_f64(rng.gen_range(0.5..=1.2)));
+        if idx + 1 < target_rounds.len() {
+            let wait = rng.gen_range(cfg.delay_min..=cfg.delay_max);
+            thread::sleep(Duration::from_secs_f64(wait));
+        }
     }
 
-    if data.is_empty() {
-        println!("수집된 데이터가 없습니다. 동행복권 차단 해제 후 다시 실행하세요.");
-        return;
+    if fetched_count == 0 {
+        println!("새로 수집된 데이터가 없습니다. (기존 누적 {}건)", records.len());
+        return Ok(records.len());
     }
 
-    let expected = (end_round - start_round + 1) as usize;
-    if data.len() < expected {
+    if failed_count > 0 {
         println!(
-            "일부 회차({}건)가 누락되었습니다. 차단되었을 수 있습니다.",
-            expected - data.len()
+            "일부 회차({failed_count}건)가 누락되었습니다. 다시 실행하면 누락된 회차부터 이어서 수집합니다."
         );
     }
 
-    if let Err(e) = write_to_csv(CSV_PATH, &data) {
-        eprintln!("CSV 파일에 데이터를 저장하는 중 오류 발생: {e}");
+    write_to_csv_atomic(&cfg.out_path, &records)?;
+    println!(
+        "신규 {fetched_count}건 저장 완료 (누적 총 {}건, '{}')",
+        records.len(),
+        cfg.out_path
+    );
+    Ok(records.len())
+}
+
+fn main() {
+    let cfg = match parse_args(env::args().skip(1)) {
+        Ok(Some(c)) => c,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("인자 오류: {e}");
+            return;
+        }
+    };
+
+    // [단계 1] 동행복권 데이터 누적 수집
+    let total_rows = if cfg.skip_fetch {
+        println!("[수집 건너뜀] 기존 CSV('{}')로 바로 학습·예측을 진행합니다.", cfg.out_path);
+        load_existing_csv(&cfg.out_path).map(|m| m.len()).unwrap_or(0)
+    } else {
+        match collect_lottery_data(&cfg) {
+            Ok(count) => count,
+            Err(e) => {
+                eprintln!("데이터 수집 중 오류 발생: {e}");
+                return;
+            }
+        }
+    };
+
+    if cfg.skip_train {
+        println!("[학습 건너뜀] --skip-train 옵션으로 LSTM 학습·예측을 생략합니다.");
+        return;
+    }
+
+    // [단계 2] 수집된 CSV 기반 LSTM 학습 및 다음 회차 예측
+    let min_required = cfg.lstm.seq_len + 1;
+    if total_rows < min_required {
+        eprintln!(
+            "LSTM 학습을 건너뜁니다: seq_len={} 학습에는 최소 {min_required}개 회차가 필요합니다 (현재: {total_rows}건, 파일: '{}').",
+            cfg.lstm.seq_len, cfg.out_path
+        );
+        return;
+    }
+
+    if let Err(e) = lstm::run_pipeline(&cfg.lstm) {
+        eprintln!("LSTM 학습·예측 중 오류 발생: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_record(round: u32) -> LotteryRecord {
+        LotteryRecord {
+            round,
+            numbers: vec![
+                "1".into(),
+                "2".into(),
+                "3".into(),
+                "4".into(),
+                "5".into(),
+                "6".into(),
+            ],
+            bonus: "7".into(),
+            prizes: vec![
+                "1000".into(),
+                "500".into(),
+                "100".into(),
+                "50".into(),
+                "5".into(),
+            ],
+        }
+    }
+
+    #[test]
+    fn round_range_resumes_from_max_existing_round() {
+        let mut map = BTreeMap::new();
+        assert_eq!(determine_round_range(&map, 1200, None, None), (1, 1200));
+
+        map.insert(1254, sample_record(1254));
+        map.insert(1255, sample_record(1255));
+        assert_eq!(determine_round_range(&map, 1257, None, None), (1256, 1257));
+        assert_eq!(determine_round_range(&map, 1255, None, None), (1256, 1255));
+        assert_eq!(determine_round_range(&map, 1257, Some(1), Some(10)), (1, 10));
+    }
+
+    #[test]
+    fn csv_atomic_save_and_reload_preserves_sorted_unique_rows() {
+        let path = std::env::temp_dir()
+            .join(format!("lotto_test_{}.csv", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+
+        let mut records = BTreeMap::new();
+        records.insert(2, sample_record(2));
+        records.insert(1, sample_record(1));
+
+        write_to_csv_atomic(&path, &records).expect("atomic save succeeds");
+        let reloaded = load_existing_csv(&path).expect("reload succeeds");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(reloaded.len(), 2);
+        let keys: Vec<u32> = reloaded.keys().copied().collect();
+        assert_eq!(keys, vec![1, 2]);
+        assert_eq!(reloaded[&1], sample_record(1));
+    }
+
+    #[test]
+    fn parse_args_supports_combined_fetch_and_lstm_flags() {
+        let args = vec![
+            "--out",
+            "custom.csv",
+            "--start",
+            "10",
+            "--end",
+            "20",
+            "--delay-min",
+            "0.2",
+            "--delay-max",
+            "0.8",
+            "--overwrite",
+            "--max-failures",
+            "3",
+            "--skip-fetch",
+            "--seq-len",
+            "5",
+            "--epochs",
+            "50",
+            "--batch-size",
+            "32",
+            "--patience",
+            "10",
+            "--val-ratio",
+            "0.2",
+            "--svg",
+            "out.svg",
+        ]
+        .into_iter()
+        .map(String::from);
+
+        let cfg = parse_args(args).expect("parse ok").expect("not help");
+        assert_eq!(cfg.out_path, "custom.csv");
+        assert_eq!(cfg.lstm.csv_path, "custom.csv");
+        assert_eq!(cfg.start_round, Some(10));
+        assert_eq!(cfg.end_round, Some(20));
+        assert_eq!(cfg.delay_min, 0.2);
+        assert_eq!(cfg.delay_max, 0.8);
+        assert!(cfg.overwrite);
+        assert_eq!(cfg.max_consecutive_failures, 3);
+        assert!(cfg.skip_fetch);
+        assert!(!cfg.skip_train);
+        assert_eq!(cfg.lstm.seq_len, 5);
+        assert_eq!(cfg.lstm.epochs, 50);
+        assert_eq!(cfg.lstm.batch_size, 32);
+        assert_eq!(cfg.lstm.patience, 10);
+        assert_eq!(cfg.lstm.val_ratio, 0.2);
+        assert_eq!(cfg.lstm.svg_path, "out.svg");
     }
 }

@@ -1,4 +1,3 @@
-use std::env;
 use std::error::Error;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -8,22 +7,47 @@ use rand::Rng;
 use rand::seq::SliceRandom;
 
 // =====================================================================
-// 모델 및 학습 하이퍼파라미터 상수
+// 모델 및 학습 하이퍼파라미터 기본값
 // =====================================================================
-const NUM_BALLS: usize = 45;
-const HIDDEN_SIZE: usize = 128;
-const DRAW_COUNT: usize = 6;
-const DEFAULT_CSV_PATH: &str = "./lotto.csv";
-const HISTORY_SVG_PATH: &str = "./training_history.svg";
-const DEFAULT_VAL_RATIO: f64 = 0.15;
-const DROPOUT_RATE: f32 = 0.2;
-const LEARNING_RATE: f32 = 0.001;
-const EPOCHS: usize = 100;
-const BATCH_SIZE: usize = 16;
-const PATIENCE: usize = 20;
+pub const NUM_BALLS: usize = 45;
+pub const HIDDEN_SIZE: usize = 128;
+pub const DRAW_COUNT: usize = 6;
+pub const DEFAULT_SVG_PATH: &str = "./training_history.svg";
+pub const DEFAULT_SEQ_LEN: usize = 1;
+pub const DEFAULT_VAL_RATIO: f64 = 0.15;
+pub const DROPOUT_RATE: f32 = 0.2;
+pub const LEARNING_RATE: f32 = 0.001;
+pub const DEFAULT_EPOCHS: usize = 100;
+pub const DEFAULT_BATCH_SIZE: usize = 16;
+pub const DEFAULT_PATIENCE: usize = 20;
+
+#[derive(Debug, Clone)]
+pub struct LstmConfig {
+    pub csv_path: String,
+    pub svg_path: String,
+    pub seq_len: usize,
+    pub val_ratio: f64,
+    pub epochs: usize,
+    pub batch_size: usize,
+    pub patience: usize,
+}
+
+impl LstmConfig {
+    pub fn with_csv(csv_path: String) -> Self {
+        Self {
+            csv_path,
+            svg_path: DEFAULT_SVG_PATH.to_string(),
+            seq_len: DEFAULT_SEQ_LEN,
+            val_ratio: DEFAULT_VAL_RATIO,
+            epochs: DEFAULT_EPOCHS,
+            batch_size: DEFAULT_BATCH_SIZE,
+            patience: DEFAULT_PATIENCE,
+        }
+    }
+}
 
 // =====================================================================
-// 1. 데이터 전처리 및 시계열 데이터셋 구축
+// 1. 데이터 전처리 및 멀티 타임스텝 시계열 데이터셋 구축
 // =====================================================================
 #[derive(Debug, Clone)]
 struct LottoRow {
@@ -33,9 +57,10 @@ struct LottoRow {
 
 #[derive(Debug, Clone)]
 struct Dataset {
-    x_train: Vec<[f32; NUM_BALLS]>,
+    seq_len: usize,
+    x_train: Vec<Vec<[f32; NUM_BALLS]>>,
     y_train: Vec<[f32; NUM_BALLS]>,
-    x_val: Vec<[f32; NUM_BALLS]>,
+    x_val: Vec<Vec<[f32; NUM_BALLS]>>,
     y_val: Vec<[f32; NUM_BALLS]>,
     rows: Vec<LottoRow>,
 }
@@ -61,8 +86,58 @@ fn ohbin_to_numbers(ohbin: &[f32; NUM_BALLS]) -> Vec<usize> {
         .collect()
 }
 
+/// 로또 이력 행을 (seq_len, 45) 시계열 윈도우 데이터셋으로 변환한다.
+fn build_dataset_from_rows(
+    rows: Vec<LottoRow>,
+    seq_len: usize,
+    val_ratio: f64,
+) -> Result<Dataset, String> {
+    if seq_len == 0 {
+        return Err("seq_len은 1 이상이어야 합니다.".to_string());
+    }
+    if rows.len() <= seq_len {
+        return Err(format!(
+            "seq_len={seq_len} 학습을 위해 최소 {}개 회차 이상의 데이터가 필요합니다 (로드된 회차: {}개).",
+            seq_len + 1,
+            rows.len()
+        ));
+    }
+
+    let encoded: Vec<[f32; NUM_BALLS]> = rows
+        .iter()
+        .map(|r| numbers_to_ohbin(&r.numbers))
+        .collect();
+
+    // X[i]: i..i+seq_len 회차 시퀀스, y[i]: i+seq_len 회차 타깃
+    let sample_count = rows.len() - seq_len;
+    let x_all: Vec<Vec<[f32; NUM_BALLS]>> = (0..sample_count)
+        .map(|i| encoded[i..i + seq_len].to_vec())
+        .collect();
+    let y_all: Vec<[f32; NUM_BALLS]> = encoded[seq_len..].to_vec();
+
+    // 시계열 순서 보존 분할 (무작위 셔플 없음)
+    let split_idx = (((x_all.len() as f64) * (1.0 - val_ratio)) as usize).max(1);
+    let x_train = x_all[..split_idx].to_vec();
+    let y_train = y_all[..split_idx].to_vec();
+    let x_val = x_all[split_idx..].to_vec();
+    let y_val = y_all[split_idx..].to_vec();
+
+    Ok(Dataset {
+        seq_len,
+        x_train,
+        y_train,
+        x_val,
+        y_val,
+        rows,
+    })
+}
+
 /// CSV 파일에서 로또 당첨 이력을 읽고 (헤더 행이 있으면 자동 건너뜀) 시계열 순서를 보존하여 분할한다.
-fn prepare_dataset(file_path: &str, val_ratio: f64) -> Result<Dataset, Box<dyn Error>> {
+fn prepare_dataset(
+    file_path: &str,
+    seq_len: usize,
+    val_ratio: f64,
+) -> Result<Dataset, Box<dyn Error>> {
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
@@ -96,54 +171,27 @@ fn prepare_dataset(file_path: &str, val_ratio: f64) -> Result<Dataset, Box<dyn E
         }
     }
 
-    if rows.len() < 2 {
-        return Err(format!(
-            "시계열 학습을 위해 최소 2개 회차 이상의 데이터가 필요합니다 (로드된 회차: {}개).",
-            rows.len()
-        )
-        .into());
-    }
+    rows.sort_by_key(|r| r.round);
 
     println!(
         "[데이터 로드] 총 {}개 회차의 데이터가 로드되었습니다. (컬럼 수: {col_count})",
         rows.len()
     );
 
-    // X: 0..N-1 회차 멀티-핫 벡터, y: 1..N 회차 멀티-핫 벡터
-    let x_all: Vec<[f32; NUM_BALLS]> = rows[..rows.len() - 1]
-        .iter()
-        .map(|r| numbers_to_ohbin(&r.numbers))
-        .collect();
-    let y_all: Vec<[f32; NUM_BALLS]> = rows[1..]
-        .iter()
-        .map(|r| numbers_to_ohbin(&r.numbers))
-        .collect();
-
-    // 시계열 순서 보존 분할 (무작위 셔플 없음)
-    let split_idx = (((x_all.len() as f64) * (1.0 - val_ratio)) as usize).max(1);
-    let x_train = x_all[..split_idx].to_vec();
-    let y_train = y_all[..split_idx].to_vec();
-    let x_val = x_all[split_idx..].to_vec();
-    let y_val = y_all[split_idx..].to_vec();
+    let ds = build_dataset_from_rows(rows, seq_len, val_ratio)?;
 
     println!(
         "[데이터 분할] 훈련 데이터(Train): {}개 | 검증 데이터(Val): {}개",
-        x_train.len(),
-        x_val.len()
+        ds.x_train.len(),
+        ds.x_val.len()
     );
     println!(
-        "              입력 X 형상: ({}, 1, {NUM_BALLS}) | 출력 y 형상: ({}, {NUM_BALLS})",
-        x_all.len(),
-        y_all.len()
+        "              입력 X 형상: ({}, {seq_len}, {NUM_BALLS}) | 출력 y 형상: ({}, {NUM_BALLS})",
+        ds.x_train.len() + ds.x_val.len(),
+        ds.y_train.len() + ds.y_val.len()
     );
 
-    Ok(Dataset {
-        x_train,
-        y_train,
-        x_val,
-        y_val,
-        rows,
-    })
+    Ok(ds)
 }
 
 // =====================================================================
@@ -180,10 +228,8 @@ impl ParamTensor {
     /// Keras 기본 커널 초기화(Glorot Uniform)
     fn glorot_uniform(fan_in: usize, fan_out: usize, rng: &mut impl Rng) -> Self {
         let limit = (6.0_f32 / (fan_in + fan_out) as f32).sqrt();
-        let data = (0..(fan_in * fan_out))
-            .map(|_| rng.gen_range(-limit..=limit))
-            .collect();
         let len = fan_in * fan_out;
+        let data = (0..len).map(|_| rng.gen_range(-limit..=limit)).collect();
         Self {
             data,
             grad: vec![0.0; len],
@@ -224,7 +270,6 @@ impl ParamTensor {
     }
 }
 
-/// LSTM 4개 게이트(i, f, g, o) 가중치 묶음
 struct GateParams {
     w: ParamTensor, // (hidden_size, input_size)
     u: ParamTensor, // (hidden_size, hidden_size)
@@ -281,15 +326,21 @@ struct ModelWeights {
 }
 
 // =====================================================================
-// 3. LSTM(128) + Dropout(0.2) + Dense(45, Sigmoid) 모델 구현
+// 3. 멀티 타임스텝 LSTM(128) + Dropout(0.2) + Dense(45, Sigmoid) (BPTT)
 // =====================================================================
-struct ForwardCache {
+struct StepCache {
     x: [f32; NUM_BALLS],
+    h_prev: [f32; HIDDEN_SIZE],
+    c_prev: [f32; HIDDEN_SIZE],
     i_gate: [f32; HIDDEN_SIZE],
     f_gate: [f32; HIDDEN_SIZE],
     g_gate: [f32; HIDDEN_SIZE],
     o_gate: [f32; HIDDEN_SIZE],
     c_tanh: [f32; HIDDEN_SIZE],
+}
+
+struct ForwardCache {
+    steps: Vec<StepCache>,
     dropout_mask: [f32; HIDDEN_SIZE],
     dropped_h: [f32; HIDDEN_SIZE],
     y_hat: [f32; NUM_BALLS],
@@ -300,15 +351,14 @@ struct LottoLstmModel {
     gate_f: GateParams,
     gate_g: GateParams,
     gate_o: GateParams,
-    dense_w: ParamTensor, // (NUM_BALLS, HIDDEN_SIZE)
-    dense_b: ParamTensor, // (NUM_BALLS)
+    dense_w: ParamTensor,
+    dense_b: ParamTensor,
     dropout_rate: f32,
     adam_step_count: u32,
 }
 
 impl LottoLstmModel {
     fn new(dropout_rate: f32, rng: &mut impl Rng) -> Self {
-        // Keras 기본값과 동일하게 forget gate bias는 1.0(unit_forget_bias=True)으로 초기화
         Self {
             gate_i: GateParams::new(NUM_BALLS, HIDDEN_SIZE, 0.0, rng),
             gate_f: GateParams::new(NUM_BALLS, HIDDEN_SIZE, 1.0, rng),
@@ -321,19 +371,20 @@ impl LottoLstmModel {
         }
     }
 
-    fn summary(&self) {
+    fn summary(&self, seq_len: usize) {
         let lstm_params = self.gate_i.param_count()
             + self.gate_f.param_count()
             + self.gate_g.param_count()
             + self.gate_o.param_count();
         let dense_params = self.dense_w.data.len() + self.dense_b.data.len();
         let total = lstm_params + dense_params;
+        let input_shape = format!("(None, {seq_len}, {NUM_BALLS})");
 
         println!("Model: \"Lotto_LSTM_Model\"");
         println!("┏━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┓");
         println!("┃ Layer (type)         ┃ Output Shape       ┃      Param # ┃");
         println!("┡━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━┩");
-        println!("│ Input_Layer (Input)  │ (None, 1, {NUM_BALLS})      │            0 │");
+        println!("│ Input_Layer (Input)  │ {input_shape:<18} │            0 │");
         println!("│ LSTM_Layer (LSTM)    │ (None, {HIDDEN_SIZE})        │ {lstm_params:>12} │");
         println!("│ Dropout_Layer        │ (None, {HIDDEN_SIZE})        │            0 │");
         println!("│ Output_Layer (Dense) │ (None, {NUM_BALLS})         │ {dense_params:>12} │");
@@ -385,49 +436,83 @@ impl LottoLstmModel {
         self.dense_b.restore(&snap.dense_b);
     }
 
-    /// 단일 샘플 순전파 (타임스텝 = 1, 초기 상태 h_prev = 0, c_prev = 0)
-    fn forward(&self, x: &[f32; NUM_BALLS], training: bool, rng: &mut impl Rng) -> ForwardCache {
-        let mut i_gate = [0.0_f32; HIDDEN_SIZE];
-        let mut f_gate = [0.0_f32; HIDDEN_SIZE];
-        let mut g_gate = [0.0_f32; HIDDEN_SIZE];
-        let mut o_gate = [0.0_f32; HIDDEN_SIZE];
-        let mut c_tanh = [0.0_f32; HIDDEN_SIZE];
-        let mut h = [0.0_f32; HIDDEN_SIZE];
+    fn forward(
+        &self,
+        x_seq: &[[f32; NUM_BALLS]],
+        training: bool,
+        rng: &mut impl Rng,
+    ) -> ForwardCache {
+        let mut h_prev = [0.0_f32; HIDDEN_SIZE];
+        let mut c_prev = [0.0_f32; HIDDEN_SIZE];
+        let mut steps = Vec::with_capacity(x_seq.len());
 
-        for u in 0..HIDDEN_SIZE {
-            let row = u * NUM_BALLS;
-            let mut sum_i = self.gate_i.b.data[u];
-            let mut sum_f = self.gate_f.b.data[u];
-            let mut sum_g = self.gate_g.b.data[u];
-            let mut sum_o = self.gate_o.b.data[u];
+        for (t, x) in x_seq.iter().enumerate() {
+            let mut i_gate = [0.0_f32; HIDDEN_SIZE];
+            let mut f_gate = [0.0_f32; HIDDEN_SIZE];
+            let mut g_gate = [0.0_f32; HIDDEN_SIZE];
+            let mut o_gate = [0.0_f32; HIDDEN_SIZE];
+            let mut c_tanh = [0.0_f32; HIDDEN_SIZE];
+            let mut h_curr = [0.0_f32; HIDDEN_SIZE];
+            let mut c_curr = [0.0_f32; HIDDEN_SIZE];
 
-            for (j, &xj) in x.iter().enumerate() {
-                if xj != 0.0 {
-                    sum_i += self.gate_i.w.data[row + j] * xj;
-                    sum_f += self.gate_f.w.data[row + j] * xj;
-                    sum_g += self.gate_g.w.data[row + j] * xj;
-                    sum_o += self.gate_o.w.data[row + j] * xj;
+            for u in 0..HIDDEN_SIZE {
+                let w_row = u * NUM_BALLS;
+                let mut sum_i = self.gate_i.b.data[u];
+                let mut sum_f = self.gate_f.b.data[u];
+                let mut sum_g = self.gate_g.b.data[u];
+                let mut sum_o = self.gate_o.b.data[u];
+
+                for (j, &xj) in x.iter().enumerate() {
+                    if xj != 0.0 {
+                        sum_i += self.gate_i.w.data[w_row + j] * xj;
+                        sum_f += self.gate_f.w.data[w_row + j] * xj;
+                        sum_g += self.gate_g.w.data[w_row + j] * xj;
+                        sum_o += self.gate_o.w.data[w_row + j] * xj;
+                    }
                 }
+
+                if t > 0 {
+                    let u_row = u * HIDDEN_SIZE;
+                    for (hj, &hp) in h_prev.iter().enumerate() {
+                        sum_i += self.gate_i.u.data[u_row + hj] * hp;
+                        sum_f += self.gate_f.u.data[u_row + hj] * hp;
+                        sum_g += self.gate_g.u.data[u_row + hj] * hp;
+                        sum_o += self.gate_o.u.data[u_row + hj] * hp;
+                    }
+                }
+
+                let iv = sigmoid(sum_i);
+                let fv = sigmoid(sum_f);
+                let gv = sum_g.tanh();
+                let ov = sigmoid(sum_o);
+                let c = fv * c_prev[u] + iv * gv;
+                let ct = c.tanh();
+
+                i_gate[u] = iv;
+                f_gate[u] = fv;
+                g_gate[u] = gv;
+                o_gate[u] = ov;
+                c_tanh[u] = ct;
+                c_curr[u] = c;
+                h_curr[u] = ov * ct;
             }
 
-            let iv = sigmoid(sum_i);
-            let fv = sigmoid(sum_f);
-            let gv = sum_g.tanh();
-            let ov = sigmoid(sum_o);
-            let c = iv * gv; // c_prev = 0
-            let ct = c.tanh();
-
-            i_gate[u] = iv;
-            f_gate[u] = fv;
-            g_gate[u] = gv;
-            o_gate[u] = ov;
-            c_tanh[u] = ct;
-            h[u] = ov * ct;
+            steps.push(StepCache {
+                x: *x,
+                h_prev,
+                c_prev,
+                i_gate,
+                f_gate,
+                g_gate,
+                o_gate,
+                c_tanh,
+            });
+            h_prev = h_curr;
+            c_prev = c_curr;
         }
 
-        // Inverted Dropout (훈련 시에만 적용)
         let mut dropout_mask = [1.0_f32; HIDDEN_SIZE];
-        let mut dropped_h = h;
+        let mut dropped_h = h_prev;
         if training && self.dropout_rate > 0.0 {
             let keep_prob = 1.0 - self.dropout_rate;
             let scale = 1.0 / keep_prob;
@@ -438,7 +523,7 @@ impl LottoLstmModel {
             {
                 if rng.r#gen::<f32>() < keep_prob {
                     *mask = scale;
-                    *dh = h[u] * scale;
+                    *dh = h_prev[u] * scale;
                 } else {
                     *mask = 0.0;
                     *dh = 0.0;
@@ -446,7 +531,6 @@ impl LottoLstmModel {
             }
         }
 
-        // Dense(45, sigmoid)
         let mut y_hat = [0.0_f32; NUM_BALLS];
         for (k, out) in y_hat.iter_mut().enumerate() {
             let row = k * HIDDEN_SIZE;
@@ -459,19 +543,13 @@ impl LottoLstmModel {
         }
 
         ForwardCache {
-            x: *x,
-            i_gate,
-            f_gate,
-            g_gate,
-            o_gate,
-            c_tanh,
+            steps,
             dropout_mask,
             dropped_h,
             y_hat,
         }
     }
 
-    /// 단일 샘플 역전파 및 배치 기울기 누적
     fn backward(&mut self, cache: &ForwardCache, target: &[f32; NUM_BALLS], batch_scale: f32) {
         let mut dz = [0.0_f32; NUM_BALLS];
         for k in 0..NUM_BALLS {
@@ -488,46 +566,74 @@ impl LottoLstmModel {
             }
         }
 
+        let mut dh_next = [0.0_f32; HIDDEN_SIZE];
         for u in 0..HIDDEN_SIZE {
-            let dh = dd[u] * cache.dropout_mask[u];
-            let ct = cache.c_tanh[u];
-            let iv = cache.i_gate[u];
-            let fv = cache.f_gate[u];
-            let gv = cache.g_gate[u];
-            let ov = cache.o_gate[u];
+            dh_next[u] = dd[u] * cache.dropout_mask[u];
+        }
+        let mut dc_next = [0.0_f32; HIDDEN_SIZE];
 
-            let da_o = dh * ct * ov * (1.0 - ov);
-            let dc = dh * ov * (1.0 - ct * ct);
-            let da_i = dc * gv * iv * (1.0 - iv);
-            let da_g = dc * iv * (1.0 - gv * gv);
-            // c_prev = 0 이므로 df = dc * c_prev = 0
-            let da_f = 0.0 * fv * (1.0 - fv);
+        for (t, step) in cache.steps.iter().enumerate().rev() {
+            let mut dh_prev = [0.0_f32; HIDDEN_SIZE];
+            let mut dc_prev = [0.0_f32; HIDDEN_SIZE];
 
-            self.gate_i.b.grad[u] += da_i;
-            self.gate_f.b.grad[u] += da_f;
-            self.gate_g.b.grad[u] += da_g;
-            self.gate_o.b.grad[u] += da_o;
+            for u in 0..HIDDEN_SIZE {
+                let dh = dh_next[u];
+                let ct = step.c_tanh[u];
+                let iv = step.i_gate[u];
+                let fv = step.f_gate[u];
+                let gv = step.g_gate[u];
+                let ov = step.o_gate[u];
 
-            let row = u * NUM_BALLS;
-            for (j, &xj) in cache.x.iter().enumerate() {
-                if xj != 0.0 {
-                    self.gate_i.w.grad[row + j] += da_i * xj;
-                    self.gate_f.w.grad[row + j] += da_f * xj;
-                    self.gate_g.w.grad[row + j] += da_g * xj;
-                    self.gate_o.w.grad[row + j] += da_o * xj;
+                let da_o = dh * ct * ov * (1.0 - ov);
+                let dc = dc_next[u] + dh * ov * (1.0 - ct * ct);
+                let da_i = dc * gv * iv * (1.0 - iv);
+                let da_g = dc * iv * (1.0 - gv * gv);
+                let da_f = dc * step.c_prev[u] * fv * (1.0 - fv);
+
+                self.gate_i.b.grad[u] += da_i;
+                self.gate_f.b.grad[u] += da_f;
+                self.gate_g.b.grad[u] += da_g;
+                self.gate_o.b.grad[u] += da_o;
+
+                let w_row = u * NUM_BALLS;
+                for (j, &xj) in step.x.iter().enumerate() {
+                    if xj != 0.0 {
+                        self.gate_i.w.grad[w_row + j] += da_i * xj;
+                        self.gate_f.w.grad[w_row + j] += da_f * xj;
+                        self.gate_g.w.grad[w_row + j] += da_g * xj;
+                        self.gate_o.w.grad[w_row + j] += da_o * xj;
+                    }
+                }
+
+                if t > 0 {
+                    let u_row = u * HIDDEN_SIZE;
+                    dc_prev[u] = dc * fv;
+                    for hj in 0..HIDDEN_SIZE {
+                        let hp = step.h_prev[hj];
+                        self.gate_i.u.grad[u_row + hj] += da_i * hp;
+                        self.gate_f.u.grad[u_row + hj] += da_f * hp;
+                        self.gate_g.u.grad[u_row + hj] += da_g * hp;
+                        self.gate_o.u.grad[u_row + hj] += da_o * hp;
+
+                        dh_prev[hj] += self.gate_i.u.data[u_row + hj] * da_i
+                            + self.gate_f.u.data[u_row + hj] * da_f
+                            + self.gate_g.u.data[u_row + hj] * da_g
+                            + self.gate_o.u.data[u_row + hj] * da_o;
+                    }
                 }
             }
+
+            dh_next = dh_prev;
+            dc_next = dc_prev;
         }
     }
 
-    /// 단일 입력 샘플의 다음 회차 45개 출현 확률을 추론한다.
-    fn predict(&self, x: &[f32; NUM_BALLS]) -> [f32; NUM_BALLS] {
+    fn predict(&self, x_seq: &[[f32; NUM_BALLS]]) -> [f32; NUM_BALLS] {
         let mut dummy_rng = rand::thread_rng();
-        self.forward(x, false, &mut dummy_rng).y_hat
+        self.forward(x_seq, false, &mut dummy_rng).y_hat
     }
 
-    /// 주어진 데이터셋에 대한 평균 이진 교차 엔트로피 손실과 이진 정확도를 계산한다.
-    fn evaluate(&self, xs: &[[f32; NUM_BALLS]], ys: &[[f32; NUM_BALLS]]) -> (f32, f32) {
+    fn evaluate(&self, xs: &[Vec<[f32; NUM_BALLS]>], ys: &[[f32; NUM_BALLS]]) -> (f32, f32) {
         if xs.is_empty() {
             return (0.0, 0.0);
         }
@@ -536,8 +642,8 @@ impl LottoLstmModel {
         let mut correct = 0_usize;
         let total_elems = xs.len() * NUM_BALLS;
 
-        for (x, y) in xs.iter().zip(ys.iter()) {
-            let y_hat = self.forward(x, false, &mut dummy_rng).y_hat;
+        for (x_seq, y) in xs.iter().zip(ys.iter()) {
+            let y_hat = self.forward(x_seq, false, &mut dummy_rng).y_hat;
             let (loss, hits) = bce_and_hits(&y_hat, y);
             total_loss += loss;
             correct += hits;
@@ -604,7 +710,6 @@ fn fit_model(
     let mut wait = 0_usize;
 
     for epoch in 1..=epochs {
-        // 훈련 미니배치 순서 셔플 (Train/Val 분할 자체는 시계열 순서 유지)
         indices.shuffle(rng);
 
         let mut train_loss_sum = 0.0_f64;
@@ -615,9 +720,9 @@ fn fit_model(
             let batch_scale = 1.0 / (batch.len() * NUM_BALLS) as f32;
 
             for &idx in batch {
-                let x = &dataset.x_train[idx];
+                let x_seq = &dataset.x_train[idx];
                 let y = &dataset.y_train[idx];
-                let cache = model.forward(x, true, rng);
+                let cache = model.forward(x_seq, true, rng);
                 let (loss, hits) = bce_and_hits(&cache.y_hat, y);
                 train_loss_sum += loss;
                 train_correct += hits;
@@ -679,7 +784,6 @@ enum SamplingMethod {
     TopK,
 }
 
-/// 예측 확률 분포에서 중복 없이 `count`개의 로또 번호(1~45)를 오름차순으로 추출한다.
 fn sample_numbers_from_probability(
     nums_prob: &[f32; NUM_BALLS],
     count: usize,
@@ -701,7 +805,6 @@ fn sample_numbers_from_probability(
         return selected;
     }
 
-    // 수치 안정성 클리핑 및 온도(Temperature) 스케일링
     let temp = temperature.max(1e-5);
     let log_probs: Vec<f64> = nums_prob
         .iter()
@@ -715,7 +818,6 @@ fn sample_numbers_from_probability(
         .map(|(i, lp)| (i + 1, (lp - max_log).exp()))
         .collect();
 
-    // 비복원 가중치 무작위 추출
     let mut selected = Vec::with_capacity(count);
     for _ in 0..count {
         let total: f64 = weights.iter().map(|(_, w)| *w).sum();
@@ -802,7 +904,6 @@ fn write_subplot_svg(
     let y_min = (min_v - margin).max(0.0);
     let y_max = max_v + margin;
 
-    // 제목 및 축 라벨
     writeln!(
         out,
         "<text x=\"{:.1}\" y=\"26\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"bold\" fill=\"#222\">{title}</text>",
@@ -821,7 +922,6 @@ fn write_subplot_svg(
         y_top + plot_h / 2.0
     )?;
 
-    // 그리드 및 y축 눈금 (5단계)
     for step in 0..=4 {
         let ratio = step as f64 / 4.0;
         let y = y_top + plot_h * (1.0 - ratio);
@@ -839,7 +939,6 @@ fn write_subplot_svg(
         )?;
     }
 
-    // x축 눈금 (최대 6개)
     let epochs = train_vals.len();
     let x_ticks = epochs.min(6);
     for tick in 0..x_ticks {
@@ -862,13 +961,11 @@ fn write_subplot_svg(
         )?;
     }
 
-    // 테두리
     writeln!(
         out,
         "<rect x=\"{x_left:.1}\" y=\"{y_top:.1}\" width=\"{plot_w:.1}\" height=\"{plot_h:.1}\" fill=\"none\" stroke=\"#444\" stroke-width=\"1.2\"/>"
     )?;
 
-    // 데이터 선
     let train_pts = build_polyline_points(train_vals, x_left, plot_w, y_top, plot_h, y_min, y_max);
     writeln!(
         out,
@@ -883,7 +980,6 @@ fn write_subplot_svg(
         )?;
     }
 
-    // 범례
     let lx = x_left + plot_w - 190.0;
     let ly = y_top + 14.0;
     let lh = if val_vals.is_empty() { 26.0 } else { 46.0 };
@@ -971,56 +1067,43 @@ fn plot_history(history: &TrainingHistory, output_path: &str) -> std::io::Result
 }
 
 // =====================================================================
-// 7. 메인 파이프라인 실행
+// 7. 통합 파이프라인 진입점
 // =====================================================================
-fn main() {
-    println!("[환경 설정] 순수 Rust CPU 환경에서 LSTM 학습을 실행합니다.");
+pub fn run_pipeline(cfg: &LstmConfig) -> Result<(), Box<dyn Error>> {
+    println!();
+    println!(
+        "[환경 설정] 순수 Rust CPU 환경에서 멀티 타임스텝 LSTM(seq_len={}) 학습을 실행합니다.",
+        cfg.seq_len
+    );
     println!("[환경 설정] 한글 폰트 스택(SVG) 설정이 적용되었습니다.");
 
-    let csv_path = env::args()
-        .nth(1)
-        .unwrap_or_else(|| DEFAULT_CSV_PATH.to_string());
-
-    if !Path::new(&csv_path).exists() {
-        eprintln!(
-            "데이터 파일을 찾을 수 없습니다: '{csv_path}'\n사용법: cargo run --release --bin lotto_lstm -- [CSV 경로]"
-        );
-        return;
+    if !Path::new(&cfg.csv_path).exists() {
+        return Err(format!("데이터 파일을 찾을 수 없습니다: '{}'", cfg.csv_path).into());
     }
 
-    // [단계 1] 데이터셋 로드 및 Train/Val 시계열 분할
-    let dataset = match prepare_dataset(&csv_path, DEFAULT_VAL_RATIO) {
-        Ok(ds) => ds,
-        Err(e) => {
-            eprintln!("데이터셋 준비 중 오류 발생: {e}");
-            return;
-        }
-    };
+    let dataset = prepare_dataset(&cfg.csv_path, cfg.seq_len, cfg.val_ratio)?;
 
-    // [단계 2] LSTM 모델 생성 및 요약 출력
     let mut rng = rand::thread_rng();
     let mut model = LottoLstmModel::new(DROPOUT_RATE, &mut rng);
-    model.summary();
+    model.summary(dataset.seq_len);
 
-    // [단계 3] 모델 훈련 실행 (Early Stopping 포함)
     let history = fit_model(
         &mut model,
         &dataset,
-        EPOCHS,
-        BATCH_SIZE,
-        PATIENCE,
+        cfg.epochs,
+        cfg.batch_size,
+        cfg.patience,
         LEARNING_RATE,
         &mut rng,
     );
 
-    // [단계 4] 학습 곡선 SVG 저장
-    if let Err(e) = plot_history(&history, HISTORY_SVG_PATH) {
+    if let Err(e) = plot_history(&history, &cfg.svg_path) {
         eprintln!("그래프 저장 중 오류 발생: {e}");
     }
 
-    // [단계 5] 최신 회차 기반 다음 미도래 회차 예측 및 추천 번호 생성
-    let latest = dataset
-        .rows
+    let input_rows = &dataset.rows[dataset.rows.len() - dataset.seq_len..];
+    let first_input_round = input_rows[0].round;
+    let latest = input_rows
         .last()
         .expect("데이터셋에 최소 1개 행이 존재해야 함");
     let latest_round = latest.round;
@@ -1028,13 +1111,22 @@ fn main() {
     let next_round = latest_round + 1;
 
     println!("{}", "=".repeat(60));
+    if dataset.seq_len > 1 {
+        println!(
+            "● 입력으로 사용된 최근 회차: {first_input_round}회 ~ {latest_round}회 (총 {}회차)",
+            dataset.seq_len
+        );
+    }
     println!("● 현재 데이터상 최신 회차 : {latest_round}회");
     println!("● 최신 회차 실제 당첨번호 : {latest_numbers:?}");
     println!("● 모델이 예측할 목표 회차 : {next_round}회");
     println!("{}", "=".repeat(60));
 
-    let latest_input = numbers_to_ohbin(&latest_numbers);
-    let next_pred_probs = model.predict(&latest_input);
+    let latest_seq: Vec<[f32; NUM_BALLS]> = input_rows
+        .iter()
+        .map(|r| numbers_to_ohbin(&r.numbers))
+        .collect();
+    let next_pred_probs = model.predict(&latest_seq);
 
     println!("\n[ {next_round}회차 추천 번호 (가중치 확률 기반 비복원 추첨 5세트) ]");
     for set_idx in 1..=5 {
@@ -1058,6 +1150,8 @@ fn main() {
     println!("\n[ {next_round}회차 모델 예측 확률 상위 TOP 6 번호 ]");
     println!("  TOP 6 : {top6:?}");
     println!("{}", "=".repeat(60));
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1108,26 +1202,50 @@ mod tests {
     }
 
     #[test]
-    fn lstm_backward_matches_finite_difference() {
+    fn multi_timestep_dataset_builds_sliding_windows() {
+        let rows: Vec<LottoRow> = (1..=10)
+            .map(|round| LottoRow {
+                round,
+                numbers: [1, 2, 3, 4, 5, round as u8 + 5],
+            })
+            .collect();
+
+        let ds = build_dataset_from_rows(rows, 3, 0.2).expect("dataset ok");
+        assert_eq!(ds.seq_len, 3);
+        assert_eq!(ds.x_train.len() + ds.x_val.len(), 7);
+        assert!(ds.x_train.iter().all(|seq| seq.len() == 3));
+        assert!(ds.x_val.iter().all(|seq| seq.len() == 3));
+        assert_eq!(ohbin_to_numbers(&ds.y_train[0]), vec![1, 2, 3, 4, 5, 9]);
+    }
+
+    #[test]
+    fn lstm_bptt_matches_finite_difference() {
         let mut rng = StdRng::seed_from_u64(7);
         let mut model = LottoLstmModel::new(0.0, &mut rng);
-        let x = numbers_to_ohbin(&[1, 5, 12, 23, 34, 45]);
+        let x_seq = vec![
+            numbers_to_ohbin(&[1, 5, 12, 23, 34, 45]),
+            numbers_to_ohbin(&[2, 7, 15, 21, 30, 44]),
+            numbers_to_ohbin(&[4, 10, 18, 25, 36, 42]),
+        ];
         let y = numbers_to_ohbin(&[3, 9, 17, 28, 33, 41]);
 
         model.zero_grad();
-        let cache = model.forward(&x, false, &mut rng);
+        let cache = model.forward(&x_seq, false, &mut rng);
         model.backward(&cache, &y, 1.0 / NUM_BALLS as f32);
 
         let eps = 1e-3_f32;
-        let check_grad = |m: &mut LottoLstmModel, get: fn(&mut LottoLstmModel) -> &mut ParamTensor, idx: usize| {
+        let check_grad = |m: &mut LottoLstmModel,
+                          get: fn(&mut LottoLstmModel) -> &mut ParamTensor,
+                          idx: usize,
+                          label: &str| {
             let analytic = get(m).grad[idx];
             let orig = get(m).data[idx];
 
             get(m).data[idx] = orig + eps;
-            let (loss_plus, _) = bce_and_hits(&m.predict(&x), &y);
+            let (loss_plus, _) = bce_and_hits(&m.predict(&x_seq), &y);
 
             get(m).data[idx] = orig - eps;
-            let (loss_minus, _) = bce_and_hits(&m.predict(&x), &y);
+            let (loss_minus, _) = bce_and_hits(&m.predict(&x_seq), &y);
 
             get(m).data[idx] = orig;
 
@@ -1135,14 +1253,17 @@ mod tests {
             let diff = (analytic - numeric).abs();
             assert!(
                 diff < 1e-3,
-                "gradient mismatch at idx={idx}: analytic={analytic}, numeric={numeric}, diff={diff}"
+                "gradient mismatch for {label}[{idx}]: analytic={analytic}, numeric={numeric}, diff={diff}"
             );
         };
 
-        check_grad(&mut model, |m| &mut m.dense_w, 0);
-        check_grad(&mut model, |m| &mut m.dense_b, 5);
-        check_grad(&mut model, |m| &mut m.gate_i.w, 0);
-        check_grad(&mut model, |m| &mut m.gate_g.w, 4);
-        check_grad(&mut model, |m| &mut m.gate_o.b, 3);
+        check_grad(&mut model, |m| &mut m.dense_w, 0, "dense_w");
+        check_grad(&mut model, |m| &mut m.dense_b, 5, "dense_b");
+        check_grad(&mut model, |m| &mut m.gate_i.w, 0, "gate_i.w");
+        check_grad(&mut model, |m| &mut m.gate_g.w, 4, "gate_g.w");
+        check_grad(&mut model, |m| &mut m.gate_f.u, 11, "gate_f.u");
+        check_grad(&mut model, |m| &mut m.gate_o.u, 23, "gate_o.u");
+        check_grad(&mut model, |m| &mut m.gate_f.b, 2, "gate_f.b");
+        check_grad(&mut model, |m| &mut m.gate_o.b, 3, "gate_o.b");
     }
 }
