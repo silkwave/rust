@@ -15,7 +15,7 @@
 │   ├── main.rs   # CLI 인자 파싱, 동행복권 데이터 누적 수집, 통합 실행
 │   └── lstm.rs   # 멀티 타임스텝 LSTM(BPTT), EarlyStopping, SVG 시각화, 번호 추첨
 ├── lotto.csv                 # 실행 시 생성/누적되는 로또 이력 CSV (기본 경로)
-└── training_history.svg      # 학습 손실·정확도 그래프 (기본 경로)
+└── training_history.svg      # 학습 손실·TOP 6 적중률 그래프 (기본 경로)
 ```
 
 ## 요구 사항
@@ -38,38 +38,69 @@ cargo run --release -- --help
 
 ## 실행 방법
 
-### 1. 기본 실행 (수집 → 학습 → 예측)
+명령은 저장소 루트에서 실행합니다. `cargo run` 뒤의 `--`는 Cargo 옵션과 프로그램 옵션을 구분합니다.
+
+### 도움말
+
+```bash
+cargo run --release -- --help
+```
+
+### 전체 수집 후 학습·예측
 
 ```bash
 cargo run --release
 ```
 
-- `lotto.csv`가 없으면 **1회 ~ 최신 회차**까지 수집한 뒤 LSTM 학습 및 다음 회차 예측을 실행합니다.
-- `lotto.csv`가 이미 있으면 **기존 최신 회차 + 1 ~ 최신 회차**만 추가 수집한 뒤 학습 및 예측을 실행합니다.
+CSV가 없으면 1회부터 API 최신 회차까지 수집합니다. CSV가 있으면 저장된 가장 큰 회차 다음부터 최신 회차까지 이어서 수집한 뒤 학습하고 다음 회차 번호를 출력합니다. 전체 회차를 처음 받으면 기본 요청 간격만으로도 시간이 오래 걸릴 수 있습니다.
 
-### 2. 빠른 테스트 (최근 구간만 수집 후 멀티 타임스텝 학습)
+### 일부 회차만 받아 빠르게 실행
+
+새 파일에 회차 범위를 제한해 수집하고 학습합니다.
 
 ```bash
-cargo run --release -- --start 1200 --seq-len 5 --epochs 100
+cargo run --release -- --out ./sample.csv --start 1200 --end 1210 --seq-len 5 --epochs 20
 ```
 
-> 1회부터 전체 회차를 수집하면 요청 간 대기 시간(`0.5~1.2초`)으로 인해 약 15~20분이 걸릴 수 있습니다. 먼저 `--start 1200`처럼 최근 구간으로 동작을 확인하는 것을 권장합니다.
+`--start`와 `--end`는 양 끝 회차를 포함합니다. `--seq-len`이 5이면 학습에는 최소 6개 회차가 필요합니다. 이미 존재하는 CSV를 지정하면 기본 동작은 기존 회차를 건너뜁니다.
 
-### 3. 수집만 실행 (`--skip-train`)
+### 데이터 수집만
 
 ```bash
-# 1회부터 lotto.csv에 누적 수집만 수행
+# 기본 lotto.csv에 최신 회차까지 누적
 cargo run --release -- --skip-train
 
-# 특정 구간만 지정해 다른 파일에 저장
-cargo run --release -- --skip-train --out ./custom.csv --start 1 --end 1255
+# 별도 파일에 지정 구간만 저장
+cargo run --release -- --out ./custom.csv --start 1200 --end 1210 --skip-train
 ```
 
-### 4. 기존 CSV로 학습·예측만 실행 (`--skip-fetch`)
+### 기존 CSV로 학습·예측만
 
 ```bash
 cargo run --release -- --skip-fetch --out ./lotto.csv --seq-len 5 --epochs 100
 ```
+
+`--skip-fetch`를 사용할 때 지정한 CSV 파일이 있어야 합니다.
+
+### 중간에 실패한 회차 다시 수집
+
+기본 실행은 기존 CSV의 가장 큰 회차 다음부터 시작합니다. 수집 도중 일부 회차가 빠졌다면 누락 구간을 명시해 다시 실행합니다.
+
+```bash
+cargo run --release -- --start 1200 --end 1250 --overwrite --skip-train
+```
+
+`--overwrite`는 지정 구간의 기존 데이터도 다시 조회해 교체합니다. 덮어쓰지 않고 누락분만 요청하려면 `--overwrite`를 빼면 됩니다.
+
+### 학습 설정 예시
+
+```bash
+cargo run --release -- --skip-fetch --out ./lotto.csv \
+  --seq-len 5 --epochs 100 --batch-size 16 --patience 20 \
+  --val-ratio 0.15 --svg ./training_history.svg
+```
+
+검증 번호 적중률은 TOP 6이 실제 당첨 번호 6개 중 맞힌 비율이며, 콘솔에는 회차당 평균 적중 수도 표시합니다. 합계 정확도는 예측 번호 합계가 실제 당첨 번호 합계와 정확히 같을 때만 적중으로 계산합니다. 과거 빈출 합계 128, 130, 133, 165 중 하나와 일치하는 비율도 별도 표시하고, 추천 번호 옆에 빈출 합계 여부를 표시합니다. 가중치 기반 추천 5세트도 실제 합계 일치율과 빈출 합계 부합률을 평가합니다.
 
 ## CLI 옵션
 
@@ -104,10 +135,12 @@ cargo run --release -- --skip-fetch --out ./lotto.csv --seq-len 5 --epochs 100
 1. **CSV 데이터 (`lotto.csv`)**: UTF-8, 회차 오름차순 정렬, 중복 제거
    - 컬럼: `회차,1등번호,2등번호,3등번호,4등번호,5등번호,6등번호,보너스,1등당첨금액,2등당첨금액,3등당첨금액,4등당첨금액,5등당첨금액`
    - 10건 수집마다 및 종료 시 `.tmp` 임시 파일에 쓴 뒤 원자적으로 교체 저장합니다.
-2. **학습 곡선 그래프 (`training_history.svg`)**: 에포크별 훈련/검증 손실(Loss) 및 이진 분류 정확도(Accuracy) 그래프
-3. **콘솔 예측 결과**:
+2. **학습 곡선 그래프 (`training_history.svg`)**: 에포크별 훈련/검증 손실(Loss) 및 TOP 6 적중률 그래프. 무작위 추천 기준(평균 0.8개, 13.33%)을 함께 표시합니다.
+3. **검증 성능**: TOP 6의 평균 적중 개수와 적중률, 가중치 기반 추천 5세트의 세트당 평균 적중 개수와 적중률을 콘솔에 출력합니다.
+4. **콘솔 예측 결과**:
+   - 최신 회차 실제 당첨 번호의 합계
    - 다음 회차 가중치 확률 기반 비복원 추천 번호 **5세트** (`temperature = 1.0`)
-   - 모델 예측 확률 상위 **TOP 6** 번호
+   - 각 추천 세트와 모델 예측 확률 상위 **TOP 6** 번호의 합계
 
 ## 참고 사항
 

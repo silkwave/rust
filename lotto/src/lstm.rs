@@ -4,6 +4,8 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use rand::Rng;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 
 // =====================================================================
@@ -12,6 +14,9 @@ use rand::seq::SliceRandom;
 pub const NUM_BALLS: usize = 45;
 pub const HIDDEN_SIZE: usize = 128;
 pub const DRAW_COUNT: usize = 6;
+const RANDOM_TOP6_HIT_RATE: f64 = DRAW_COUNT as f64 / NUM_BALLS as f64;
+// 저장된 과거 회차에서 자주 나온 1등 번호 합계. 합계 부합률과 출력 표시에 사용한다.
+const FREQUENT_DRAW_SUMS: [usize; 4] = [128, 130, 133, 165];
 pub const DEFAULT_SVG_PATH: &str = "./training_history.svg";
 pub const DEFAULT_SEQ_LEN: usize = 1;
 pub const DEFAULT_VAL_RATIO: f64 = 0.15;
@@ -639,39 +644,153 @@ impl LottoLstmModel {
         }
         let mut dummy_rng = rand::thread_rng();
         let mut total_loss = 0.0_f64;
-        let mut correct = 0_usize;
+        let mut total_hits = 0_usize;
         let total_elems = xs.len() * NUM_BALLS;
 
         for (x_seq, y) in xs.iter().zip(ys.iter()) {
             let y_hat = self.forward(x_seq, false, &mut dummy_rng).y_hat;
             let (loss, hits) = bce_and_hits(&y_hat, y);
             total_loss += loss;
-            correct += hits;
+            total_hits += hits;
         }
 
         (
             (total_loss / total_elems as f64) as f32,
-            correct as f32 / total_elems as f32,
+            total_hits as f32 / (xs.len() * DRAW_COUNT) as f32,
         )
     }
+}
+
+/// 예측 점수 상위 6개 번호 중 실제 당첨 번호의 개수를 센다.
+fn top6_hit_count(y_hat: &[f32; NUM_BALLS], y: &[f32; NUM_BALLS]) -> usize {
+    top6_indices(y_hat)
+        .iter()
+        .filter(|&&idx| y[idx] >= 0.5)
+        .count()
+}
+
+fn top6_indices(y_hat: &[f32; NUM_BALLS]) -> Vec<usize> {
+    let mut ranked: Vec<usize> = (0..NUM_BALLS).collect();
+    // 예측 점수가 같으면 작은 번호를 먼저 두어 TOP 6 선택을 재현 가능하게 한다.
+    ranked.sort_unstable_by(|&a, &b| {
+        y_hat[b].total_cmp(&y_hat[a]).then_with(|| a.cmp(&b))
+    });
+    ranked.truncate(DRAW_COUNT);
+    ranked
+}
+
+fn target_number_sum(y: &[f32; NUM_BALLS]) -> usize {
+    // 타깃 멀티 핫 벡터에서 당첨 번호의 실제 번호값을 더한다.
+    y.iter()
+        .enumerate()
+        .filter_map(|(idx, &is_drawn)| (is_drawn >= 0.5).then_some(idx + 1))
+        .sum()
+}
+
+fn predicted_top6_sum(y_hat: &[f32; NUM_BALLS]) -> usize {
+    top6_indices(y_hat).iter().map(|&idx| idx + 1).sum()
+}
+
+fn is_frequent_draw_sum(sum: usize) -> bool {
+    FREQUENT_DRAW_SUMS.contains(&sum)
+}
+
+fn top6_sum_matches(y_hat: &[f32; NUM_BALLS], y: &[f32; NUM_BALLS]) -> bool {
+    // 번호별 적중 개수와 별도로, 두 6개 번호 합계가 완전히 같을 때만 true다.
+    predicted_top6_sum(y_hat) == target_number_sum(y)
+}
+
+/// TOP 6 예측 합계가 실제 당첨 번호 합계와 정확히 같은 비율을 계산한다.
+fn evaluate_top6_sum_accuracy(
+    model: &LottoLstmModel,
+    xs: &[Vec<[f32; NUM_BALLS]>],
+    ys: &[[f32; NUM_BALLS]],
+) -> Option<(usize, usize, f64)> {
+    // 검증 회차별 TOP 6 합계를 실제 당첨 합계와 비교해 정확 일치 횟수를 센다.
+    let pairs = xs.len().min(ys.len());
+    if pairs == 0 {
+        return None;
+    }
+
+    let mut exact_matches = 0_usize;
+    for (x_seq, y) in xs.iter().zip(ys.iter()).take(pairs) {
+        if top6_sum_matches(&model.predict(x_seq), y) {
+            exact_matches += 1;
+        }
+    }
+
+    Some((exact_matches, pairs, exact_matches as f64 / pairs as f64))
+}
+
+/// TOP 6 합계가 과거 빈출 합계(128, 130, 133, 165)에 속하는 비율.
+fn evaluate_top6_frequent_sum_rate(
+    model: &LottoLstmModel,
+    xs: &[Vec<[f32; NUM_BALLS]>],
+) -> Option<f64> {
+    if xs.is_empty() {
+        return None;
+    }
+
+    let mut matches = 0_usize;
+    for x_seq in xs {
+        if is_frequent_draw_sum(predicted_top6_sum(&model.predict(x_seq))) {
+            matches += 1;
+        }
+    }
+    Some(matches as f64 / xs.len() as f64)
+}
+
+/// 합계별로 1~45에서 서로 다른 6개 번호를 고르는 조합 수를 반환한다.
+fn six_number_combination_counts_by_sum() -> Vec<u64> {
+    // ways[k][sum]은 1~45에서 서로 다른 k개 번호를 골라 합이 sum인 조합 수다.
+    const MAX_SUM: usize = NUM_BALLS * DRAW_COUNT;
+    let mut ways = vec![vec![0_u64; MAX_SUM + 1]; DRAW_COUNT + 1];
+    ways[0][0] = 1;
+    for number in 1..=NUM_BALLS {
+        for count in (1..=DRAW_COUNT).rev() {
+            for sum in (number..=MAX_SUM).rev() {
+                ways[count][sum] += ways[count - 1][sum - number];
+            }
+        }
+    }
+    ways.pop().expect("조합 수 테이블에 6개 번호 행이 존재해야 함")
+}
+
+/// 검증 실제 합계와 같은 합계를 균등 무작위 6개 번호가 만들 확률.
+fn random_sum_match_baseline(ys: &[[f32; NUM_BALLS]], counts: &[u64]) -> Option<f64> {
+    if ys.is_empty() {
+        return None;
+    }
+
+    let total_combinations: u64 = counts.iter().sum();
+    let total_match_probability: f64 = ys
+        .iter()
+        .map(|target| counts[target_number_sum(target)] as f64 / total_combinations as f64)
+        .sum();
+    Some(total_match_probability / ys.len() as f64)
+}
+
+/// 균등 무작위 6개 번호 합계가 과거 빈출 합계 중 하나일 확률.
+fn random_frequent_sum_baseline(counts: &[u64]) -> f64 {
+    let total: u64 = counts.iter().sum();
+    FREQUENT_DRAW_SUMS
+        .iter()
+        .map(|&sum| counts[sum])
+        .sum::<u64>() as f64
+        / total as f64
 }
 
 fn bce_and_hits(y_hat: &[f32; NUM_BALLS], y: &[f32; NUM_BALLS]) -> (f64, usize) {
     let eps = 1e-7_f64;
     let mut loss_sum = 0.0_f64;
-    let mut hits = 0_usize;
 
     for (&p, &t) in y_hat.iter().zip(y.iter()) {
         let pf = (p as f64).clamp(eps, 1.0 - eps);
         let tf = t as f64;
         loss_sum -= tf * pf.ln() + (1.0 - tf) * (1.0 - pf).ln();
-
-        if (p >= 0.5) == (t >= 0.5) {
-            hits += 1;
-        }
     }
 
-    (loss_sum, hits)
+    (loss_sum, top6_hit_count(y_hat, y))
 }
 
 // =====================================================================
@@ -680,8 +799,8 @@ fn bce_and_hits(y_hat: &[f32; NUM_BALLS], y: &[f32; NUM_BALLS]) -> (f64, usize) 
 struct TrainingHistory {
     train_loss: Vec<f32>,
     val_loss: Vec<f32>,
-    train_acc: Vec<f32>,
-    val_acc: Vec<f32>,
+    train_hit_rate: Vec<f32>,
+    val_hit_rate: Vec<f32>,
 }
 
 fn fit_model(
@@ -700,8 +819,8 @@ fn fit_model(
     let mut history = TrainingHistory {
         train_loss: Vec::with_capacity(epochs),
         val_loss: Vec::with_capacity(epochs),
-        train_acc: Vec::with_capacity(epochs),
-        val_acc: Vec::with_capacity(epochs),
+        train_hit_rate: Vec::with_capacity(epochs),
+        val_hit_rate: Vec::with_capacity(epochs),
     };
 
     let mut best_val_loss = f32::INFINITY;
@@ -713,7 +832,7 @@ fn fit_model(
         indices.shuffle(rng);
 
         let mut train_loss_sum = 0.0_f64;
-        let mut train_correct = 0_usize;
+        let mut train_hits = 0_usize;
 
         for batch in indices.chunks(batch_size) {
             model.zero_grad();
@@ -725,7 +844,7 @@ fn fit_model(
                 let cache = model.forward(x_seq, true, rng);
                 let (loss, hits) = bce_and_hits(&cache.y_hat, y);
                 train_loss_sum += loss;
-                train_correct += hits;
+                train_hits += hits;
                 model.backward(&cache, y, batch_scale);
             }
 
@@ -734,18 +853,22 @@ fn fit_model(
 
         let total_train_elems = n_train * NUM_BALLS;
         let tr_loss = (train_loss_sum / total_train_elems as f64) as f32;
-        let tr_acc = train_correct as f32 / total_train_elems as f32;
+        let tr_hit_rate = train_hits as f32 / (n_train * DRAW_COUNT) as f32;
 
         history.train_loss.push(tr_loss);
-        history.train_acc.push(tr_acc);
+        history.train_hit_rate.push(tr_hit_rate);
 
         if has_val {
-            let (va_loss, va_acc) = model.evaluate(&dataset.x_val, &dataset.y_val);
+            let (va_loss, va_hit_rate) = model.evaluate(&dataset.x_val, &dataset.y_val);
             history.val_loss.push(va_loss);
-            history.val_acc.push(va_acc);
+            history.val_hit_rate.push(va_hit_rate);
 
             println!(
-                "Epoch {epoch:>3}/{epochs} - loss: {tr_loss:.4} - binary_accuracy: {tr_acc:.4} - val_loss: {va_loss:.4} - val_binary_accuracy: {va_acc:.4}"
+                "Epoch {epoch:>3}/{epochs} - loss: {tr_loss:.4} - train TOP6 적중률: {:.2}% ({:.3}개/회차) - val_loss: {va_loss:.4} - val TOP6 적중률: {:.2}% ({:.3}개/회차)",
+                tr_hit_rate * 100.0,
+                tr_hit_rate * DRAW_COUNT as f32,
+                va_hit_rate * 100.0,
+                va_hit_rate * DRAW_COUNT as f32,
             );
 
             if va_loss < best_val_loss {
@@ -763,7 +886,11 @@ fn fit_model(
                 }
             }
         } else {
-            println!("Epoch {epoch:>3}/{epochs} - loss: {tr_loss:.4} - binary_accuracy: {tr_acc:.4}");
+            println!(
+                "Epoch {epoch:>3}/{epochs} - loss: {tr_loss:.4} - train TOP6 적중률: {:.2}% ({:.3}개/회차)",
+                tr_hit_rate * 100.0,
+                tr_hit_rate * DRAW_COUNT as f32,
+            );
         }
     }
 
@@ -840,6 +967,56 @@ fn sample_numbers_from_probability(
     selected
 }
 
+/// 검증 회차마다 가중치 기반 추천 5세트를 만들고 번호 적중 및 합계 지표를 계산한다.
+fn evaluate_weighted_five_sets(
+    model: &LottoLstmModel,
+    xs: &[Vec<[f32; NUM_BALLS]>],
+    ys: &[[f32; NUM_BALLS]],
+) -> Option<(f32, f32, f32, f32)> {
+    if xs.is_empty() || ys.is_empty() {
+        return None;
+    }
+
+    // 고정 시드로 검증 추천을 재현 가능하게 만든다.
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut total_hits = 0_usize;
+    let mut total_sets = 0_usize;
+    let mut total_sum_matches = 0_usize;
+    let mut total_frequent_sum_matches = 0_usize;
+
+    for (x_seq, y) in xs.iter().zip(ys.iter()) {
+        let probs = model.predict(x_seq);
+        for _ in 0..5 {
+            let nums = sample_numbers_from_probability(
+                &probs,
+                DRAW_COUNT,
+                SamplingMethod::Weighted,
+                1.0,
+                &mut rng,
+            );
+            total_hits += nums.iter().filter(|&&n| y[n - 1] >= 0.5).count();
+            let predicted_sum: usize = nums.iter().sum();
+            // 실제 합계와 정확히 같을 때만 합계 적중으로 센다.
+            if predicted_sum == target_number_sum(y) {
+                total_sum_matches += 1;
+            }
+            // 빈출 합계 부합은 실제 회차 일치와 별도의 지표다.
+            if is_frequent_draw_sum(predicted_sum) {
+                total_frequent_sum_matches += 1;
+            }
+            total_sets += 1;
+        }
+    }
+
+    let avg_hits = total_hits as f32 / total_sets as f32;
+    Some((
+        avg_hits,
+        avg_hits / DRAW_COUNT as f32,
+        total_sum_matches as f32 / total_sets as f32,
+        total_frequent_sum_matches as f32 / total_sets as f32,
+    ))
+}
+
 // =====================================================================
 // 6. 학습 곡선 SVG 시각화 (외부 그래픽/폰트 의존성 없음)
 // =====================================================================
@@ -880,6 +1057,7 @@ fn write_subplot_svg(
     val_vals: &[f32],
     train_label: &str,
     val_label: &str,
+    reference_line: Option<(f64, &str)>,
 ) -> std::io::Result<()> {
     if train_vals.is_empty() {
         return Ok(());
@@ -899,6 +1077,10 @@ fn write_subplot_svg(
     for &v in train_vals.iter().chain(val_vals.iter()) {
         min_v = min_v.min(v as f64);
         max_v = max_v.max(v as f64);
+    }
+    if let Some((reference, _)) = reference_line {
+        min_v = min_v.min(reference);
+        max_v = max_v.max(reference);
     }
     let margin = ((max_v - min_v) * 0.08).max(0.01);
     let y_min = (min_v - margin).max(0.0);
@@ -936,6 +1118,21 @@ fn write_subplot_svg(
             "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-size=\"11\" fill=\"#555\">{val:.3}</text>",
             x_left - 8.0,
             y + 4.0
+        )?;
+    }
+
+    if let Some((reference, label)) = reference_line {
+        let y = y_top + plot_h * (1.0 - (reference - y_min) / (y_max - y_min).max(1e-9));
+        writeln!(
+            out,
+            "<line x1=\"{x_left:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{y:.1}\" stroke=\"#d97706\" stroke-width=\"1.5\" stroke-dasharray=\"3,4\"/>",
+            x_left + plot_w
+        )?;
+        writeln!(
+            out,
+            "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-size=\"10\" fill=\"#b45309\">{label}</text>",
+            x_left + plot_w - 4.0,
+            y - 4.0
         )?;
     }
 
@@ -1045,6 +1242,7 @@ fn plot_history(history: &TrainingHistory, output_path: &str) -> std::io::Result
         &history.val_loss,
         "훈련 손실 (Train Loss)",
         "검증 손실 (Val Loss)",
+        None,
     )?;
 
     write_subplot_svg(
@@ -1052,12 +1250,13 @@ fn plot_history(history: &TrainingHistory, output_path: &str) -> std::io::Result
         panel_w,
         panel_w,
         total_h,
-        "에포크별 이진 분류 정확도(Accuracy) 추이",
-        "정확도",
-        &history.train_acc,
-        &history.val_acc,
-        "훈련 정확도 (Train Acc)",
-        "검증 정확도 (Val Acc)",
+        "TOP 6 적중률 (무작위 기준 13.33%)",
+        "맞힌 번호 / 예측 번호 6개",
+        &history.train_hit_rate,
+        &history.val_hit_rate,
+        "훈련 TOP 6 적중률",
+        "검증 TOP 6 적중률",
+        Some((RANDOM_TOP6_HIT_RATE, "무작위 기준 13.33%")),
     )?;
 
     writeln!(out, "</svg>")?;
@@ -1097,6 +1296,57 @@ pub fn run_pipeline(cfg: &LstmConfig) -> Result<(), Box<dyn Error>> {
         &mut rng,
     );
 
+    println!(
+        "[비교 기준] 균등 무작위 TOP 6 기대값: {:.3}개/회차 ({:.2}%)",
+        RANDOM_TOP6_HIT_RATE * DRAW_COUNT as f64,
+        RANDOM_TOP6_HIT_RATE * 100.0,
+    );
+    if !dataset.x_val.is_empty() {
+        // 두 무작위 합계 기준이 같은 조합 분포를 쓰므로 한 번만 계산해 공유한다.
+        let sum_combination_counts = six_number_combination_counts_by_sum();
+        let (val_loss, top6_hit_rate) = model.evaluate(&dataset.x_val, &dataset.y_val);
+        println!(
+            "[검증 TOP 6] 평균 적중 {:.3}개/회차, 적중률 {:.2}% (BCE loss {:.4})",
+            top6_hit_rate * DRAW_COUNT as f32,
+            top6_hit_rate * 100.0,
+            val_loss,
+        );
+        if let Some((matches, rounds, accuracy)) =
+            evaluate_top6_sum_accuracy(&model, &dataset.x_val, &dataset.y_val)
+        {
+            let baseline = random_sum_match_baseline(&dataset.y_val, &sum_combination_counts)
+                .unwrap_or(0.0);
+            println!(
+                "[검증 1등 합계 정확도] 실제 합계와 정확히 일치: {matches}/{rounds}회 ({:.2}%), 무작위 기준 {:.4}%",
+                accuracy * 100.0,
+                baseline * 100.0,
+            );
+        }
+        if let Some(frequent_sum_rate) =
+            evaluate_top6_frequent_sum_rate(&model, &dataset.x_val)
+        {
+            println!(
+                "[검증 빈출 합계 부합률] TOP 6 합계가 128·130·133·165 중 하나: {:.2}% (무작위 기준 {:.2}%)",
+                frequent_sum_rate * 100.0,
+                random_frequent_sum_baseline(&sum_combination_counts) * 100.0,
+            );
+        }
+        if let Some((avg_hits, hit_rate, sum_accuracy, frequent_sum_rate)) =
+            evaluate_weighted_five_sets(&model, &dataset.x_val, &dataset.y_val)
+        {
+            println!(
+                "[검증 가중치 추천 5세트] 번호 평균 적중 {:.3}개 ({:.2}%), 실제 합계 일치율 {:.2}%, 빈출 합계 부합률 {:.2}% (무작위 빈출 합계 기준 {:.2}%)",
+                avg_hits,
+                hit_rate * 100.0,
+                sum_accuracy * 100.0,
+                frequent_sum_rate * 100.0,
+                random_frequent_sum_baseline(&sum_combination_counts) * 100.0,
+            );
+        }
+    } else {
+        println!("[검증 성능] 검증 데이터가 없어 TOP 6 및 5세트 성능을 계산하지 않았습니다.");
+    }
+
     if let Err(e) = plot_history(&history, &cfg.svg_path) {
         eprintln!("그래프 저장 중 오류 발생: {e}");
     }
@@ -1108,6 +1358,7 @@ pub fn run_pipeline(cfg: &LstmConfig) -> Result<(), Box<dyn Error>> {
         .expect("데이터셋에 최소 1개 행이 존재해야 함");
     let latest_round = latest.round;
     let latest_numbers = latest.numbers;
+    let latest_sum: u32 = latest_numbers.iter().map(|&n| u32::from(n)).sum();
     let next_round = latest_round + 1;
 
     println!("{}", "=".repeat(60));
@@ -1118,7 +1369,7 @@ pub fn run_pipeline(cfg: &LstmConfig) -> Result<(), Box<dyn Error>> {
         );
     }
     println!("● 현재 데이터상 최신 회차 : {latest_round}회");
-    println!("● 최신 회차 실제 당첨번호 : {latest_numbers:?}");
+    println!("● 최신 회차 실제 당첨번호 : {latest_numbers:?} (합계: {latest_sum})");
     println!("● 모델이 예측할 목표 회차 : {next_round}회");
     println!("{}", "=".repeat(60));
 
@@ -1137,7 +1388,13 @@ pub fn run_pipeline(cfg: &LstmConfig) -> Result<(), Box<dyn Error>> {
             1.0,
             &mut rng,
         );
-        println!("  세트 {set_idx}: {nums:?}");
+        let sum: usize = nums.iter().sum();
+        let frequent_suffix = if is_frequent_draw_sum(sum) {
+            ", 빈출 합계"
+        } else {
+            ""
+        };
+        println!("  세트 {set_idx}: {nums:?} (합계: {sum}{frequent_suffix})");
     }
 
     let top6 = sample_numbers_from_probability(
@@ -1148,7 +1405,13 @@ pub fn run_pipeline(cfg: &LstmConfig) -> Result<(), Box<dyn Error>> {
         &mut rng,
     );
     println!("\n[ {next_round}회차 모델 예측 확률 상위 TOP 6 번호 ]");
-    println!("  TOP 6 : {top6:?}");
+    let top6_sum: usize = top6.iter().sum();
+    let frequent_suffix = if is_frequent_draw_sum(top6_sum) {
+        ", 빈출 합계"
+    } else {
+        ""
+    };
+    println!("  TOP 6 : {top6:?} (합계: {top6_sum}{frequent_suffix})");
     println!("{}", "=".repeat(60));
 
     Ok(())
