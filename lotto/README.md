@@ -12,10 +12,28 @@
 .
 ├── Cargo.toml
 ├── src/
-│   ├── main.rs   # CLI 인자 파싱, 동행복권 데이터 누적 수집, 통합 실행
-│   └── lstm.rs   # 멀티 타임스텝 LSTM(BPTT), EarlyStopping, SVG 시각화, 번호 추첨
-├── lotto.csv                 # 실행 시 생성/누적되는 로또 이력 CSV (기본 경로)
-└── training_history.svg      # 학습 손실·TOP 6 적중률 그래프 (기본 경로)
+│   ├── main.rs          # 프로그램 실행 흐름
+│   ├── cli/
+│   │   ├── mod.rs           # CLI 기능 공개 인터페이스
+│   │   ├── config.rs        # 통합 CLI 설정과 기본값
+│   │   ├── parse.rs         # 인자 순회와 공통 검증
+│   │   ├── fetch_options.rs # 수집 옵션 파싱
+│   │   ├── lstm_options.rs  # LSTM 옵션 파싱
+│   │   └── help.rs          # 도움말 출력
+│   ├── lottery/
+│   │   ├── mod.rs       # 기능 공개 인터페이스
+│   │   ├── api.rs       # 동행복권 API 요청과 응답 파싱
+│   │   ├── csv.rs       # 기존 데이터 읽기와 원자적 저장
+│   │   └── collect.rs   # 수집 범위 결정과 수집 흐름
+│   └── lstm/
+│       ├── mod.rs        # 학습·추론 파이프라인 조정
+│       ├── data.rs       # CSV 전처리와 시계열 데이터셋 구성
+│       ├── model.rs      # LSTM 순전파·역전파와 최적화
+│       ├── model_io.rs   # 가중치 파일 저장·로드
+│       ├── evaluation.rs # 평가 지표와 기준선
+│       ├── training.rs   # 학습 루프와 워크포워드 CV
+│       └── predict.rs    # 추천 번호 샘플링과 출력
+└── lotto.csv            # 실행 시 생성/누적되는 로또 이력 CSV (기본 경로)
 ```
 
 ## 요구 사항
@@ -23,14 +41,14 @@
 - Rust (Edition 2024 지원 최신 버전 권장)
 - 시스템 OpenSSL 개발 라이브러리 (`reqwest` native-tls 빌드용)
 
-## 빌드 및 테스트
+## 빌드 및 확인
 
 ```bash
 # 릴리스 빌드
 cargo build --release
 
-# 단위 테스트 실행 (수집/CSV 병합, BPTT 기울기 검증, 샘플링 등)
-cargo test
+# 타입 및 빌드 확인
+cargo check
 
 # 도움말 출력
 cargo run --release -- --help
@@ -89,7 +107,7 @@ cargo run --release -- --skip-fetch
 cargo run --release -- --skip-fetch --out ./lotto.csv \
   --seq-len 5 --epochs 100 --batch-size 16 --patience 20 \
   --val-ratio 0.15 --lr 0.001 --dropout 0.2 --weight-decay 0.0001 \
-  --grad-clip 1.0 --lr-patience 5 --seed 42 --svg ./training_history.svg
+  --grad-clip 1.0 --lr-patience 5 --seed 42
 ```
 
 `--skip-fetch`를 사용할 때 지정한 CSV 파일이 있어야 합니다. 검증 번호 적중률은 TOP 6이 실제 당첨 번호 6개 중 맞힌 비율이며, 훈련 데이터(`y_train`) 기준 빈출 상위 4개 합계 부합률과 추천 세트의 실제 합계 일치율도 함께 표시합니다.
@@ -165,7 +183,6 @@ cargo run --release -- --skip-fetch --seq-len 5 --rich-features \
 | `--save-model <경로>` | 미지정 | 최적 가중치·메타데이터 바이너리 저장 |
 | `--load-model <경로>` | 미지정 | 저장된 모델 가중치 불러오기 |
 | `--predict-only` | 꺼짐 | 학습 없이 `--load-model`로 다음 회차만 추론 |
-| `--svg <경로>` | `./training_history.svg` | 학습 곡선 SVG 그래프 저장 경로 |
 | `--skip-train` | 꺼짐 | 수집만 하고 LSTM 학습·예측을 건너뛰기 |
 | `-h`, `--help` | - | 도움말 출력 |
 
@@ -175,13 +192,12 @@ cargo run --release -- --skip-fetch --seq-len 5 --rich-features \
    - 컬럼: `회차,1등번호,2등번호,3등번호,4등번호,5등번호,6등번호,보너스,1등당첨금액,2등당첨금액,3등당첨금액,4등당첨금액,5등당첨금액`
    - 10건 수집마다 및 종료 시 `.tmp` 임시 파일에 쓴 뒤 `sync_all` 후 원자적으로 교체 저장합니다.
 2. **모델 파일 (`--save-model <경로>`)**: 매직 헤더(`LOTTO_LSTM_V1`) + 메타데이터 + 리틀엔디언 `f32` 가중치 바이너리 (원자적 저장).
-3. **학습 곡선 그래프 (`training_history.svg`)**: 에포크별 훈련/검증 손실(Loss) 및 TOP 6 적중률 그래프. 무작위 추천 기준(평균 0.8개, 13.33%)을 함께 표시합니다.
-4. **검증 성능 및 비교 기준**:
+3. **검증 성능 및 비교 기준**:
    - 균등 무작위, 인과적 전체 출현 빈도, 최근 `--ma-window`회 이동평균 베이스라인
    - TOP 6 평균 적중 개수·적중률·합계 정확도·훈련 빈출 상위 4개 합계 부합률
    - 가중치 기반 추천 `--sets`세트의 평균 적중 개수·실제 합계 일치율·빈출 합계 부합률
    - `--cv-folds >= 2` 지정 시 Expanding Window 교차검증 평균 ± 표준편차
-5. **콘솔 예측 결과**:
+4. **콘솔 예측 결과**:
    - 최신 회차 실제 당첨 번호·합계 및 참고 빈출 합계(상위 4개)
    - 다음 회차 가중치 확률 기반 비복원 추천 번호 `--sets`세트 (`--temperature` 적용)
    - 모델 예측 확률 상위 **TOP 6** 번호와 합계
