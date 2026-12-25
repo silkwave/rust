@@ -1,0 +1,14 @@
+[workspace]
+members = [
+    "ex01",
+    "ex02",
+    "ex03",
+    "ex04",
+    "ex05",
+    "ex06",                
+]
+
+# 최신 Rust 2024 에디션의 디펜던시 분석기를 사용하도록 지정
+resolver = "3"
+
+# cargo run --bin ex01
