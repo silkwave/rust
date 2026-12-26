@@ -1,3 +1,5 @@
+const MAX_INPUT_DIGITS: usize = 15;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Operator {
     Add,
@@ -72,6 +74,14 @@ impl Calculator {
 
     fn enter_digit(&mut self, digit: &str) {
         self.begin_new_number_if_needed();
+        let digit_count = self
+            .display
+            .chars()
+            .filter(|ch| ch.is_ascii_digit())
+            .count();
+        if digit != "." && digit_count >= MAX_INPUT_DIGITS {
+            return;
+        }
         if self.display == "0" && digit != "." {
             self.display.clear();
         }
@@ -146,6 +156,35 @@ impl Calculator {
         self.display.clear();
     }
 
+    fn clear_entry(&mut self) {
+        self.display.clear();
+        self.starts_new_number = false;
+        self.just_calculated = false;
+    }
+
+    pub(crate) fn backspace(&mut self) {
+        if self.error {
+            self.clear();
+            return;
+        }
+        if self.just_calculated {
+            return;
+        }
+        if self.starts_new_number {
+            self.accumulator = None;
+            self.pending_operator = None;
+            self.starts_new_number = false;
+            self.display.clear();
+            self.repeat_operation = None;
+            return;
+        }
+        self.display.pop();
+        if self.display.is_empty() || self.display == "-" {
+            self.display = "0".to_owned();
+        }
+        self.repeat_operation = None;
+    }
+
     fn begin_new_number_if_needed(&mut self) {
         if self.starts_new_number || self.just_calculated {
             self.display.clear();
@@ -163,10 +202,10 @@ impl Calculator {
 
     fn number_string(value: f64) -> String {
         if value == 0.0 {
-            "0".to_owned()
-        } else {
-            value.to_string()
+            return "0".to_owned();
         }
+        let rounded: f64 = format!("{value:.15e}").parse().unwrap_or(value);
+        rounded.to_string()
     }
 
     pub(crate) fn formatted_display(&self) -> String {
@@ -183,8 +222,9 @@ impl Calculator {
         let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, ""));
         let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
         let mut grouped = String::with_capacity(raw.len() + raw.len() / 3);
+        let digit_count = integer.chars().count();
         for (index, ch) in integer.chars().enumerate() {
-            if index > 0 && (integer.len() - index) % 3 == 0 {
+            if index > 0 && (digit_count - index) % 3 == 0 {
                 grouped.push(',');
             }
             grouped.push(ch);
@@ -195,28 +235,30 @@ impl Calculator {
         }
         if !exponent.is_empty() {
             grouped.push('e');
-            grouped.push_str(exponent);
+            grouped.push_str(&exponent.replace('-', "−"));
         }
         format!("{sign}{grouped}")
     }
 
     pub(crate) fn press(&mut self, label: &str) {
-        if (label.len() == 1 && label.as_bytes()[0].is_ascii_digit()) || label == "." {
+        let is_digit = (label.len() == 1 && label.as_bytes()[0].is_ascii_digit()) || label == ".";
+        if is_digit {
             if self.error {
                 self.clear();
             }
             self.enter_digit(label);
-        } else if !self.error {
-            if let Some(operator) = Operator::from_button(label) {
-                self.enter_operator(operator);
-            } else {
-                match label {
-                    "=" => self.equals(),
-                    "AC" | "C" => self.clear(),
-                    "+/−" => self.toggle_sign(),
-                    "%" => self.percent(),
-                    _ => return,
-                }
+        } else if self.error {
+            return;
+        } else if let Some(operator) = Operator::from_button(label) {
+            self.enter_operator(operator);
+        } else {
+            match label {
+                "=" => self.equals(),
+                "AC" => self.clear(),
+                "C" => self.clear_entry(),
+                "+/−" => self.toggle_sign(),
+                "%" => self.percent(),
+                _ => return,
             }
         }
         if label != "=" {
@@ -227,7 +269,7 @@ impl Calculator {
 
 #[cfg(test)]
 mod tests {
-    use super::Calculator;
+    use super::{Calculator, MAX_INPUT_DIGITS};
 
     fn press_sequence(labels: &[&str]) -> Calculator {
         let mut calculator = Calculator::default();
@@ -268,5 +310,45 @@ mod tests {
     fn display_groups_integer_digits_and_preserves_fraction() {
         let calculator = press_sequence(&["1", "2", "3", "4", ".", "5"]);
         assert_eq!(calculator.formatted_display(), "1,234.5");
+    }
+
+    #[test]
+    fn floating_point_artifacts_are_removed() {
+        let calculator = press_sequence(&["0", ".", "1", "+", "0", ".", "2", "="]);
+        assert_eq!(calculator.display, "0.3");
+    }
+
+    #[test]
+    fn clear_entry_keeps_pending_operation() {
+        let calculator = press_sequence(&["5", "+", "2", "C", "3", "="]);
+        assert_eq!(calculator.display, "8");
+    }
+
+    #[test]
+    fn backspace_deletes_digit_and_cancels_pending_operator() {
+        let mut calculator = press_sequence(&["1", "2", "3"]);
+        calculator.backspace();
+        assert_eq!(calculator.display, "12");
+
+        let mut calculator = press_sequence(&["5", "+"]);
+        calculator.backspace();
+        calculator.press("3");
+        calculator.press("=");
+        assert_eq!(calculator.display, "3");
+    }
+
+    #[test]
+    fn formatted_display_replaces_exponent_minus() {
+        let calculator = Calculator {
+            display: "1.5e-7".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(calculator.formatted_display(), "1.5e−7");
+    }
+
+    #[test]
+    fn input_digits_are_limited() {
+        let calculator = press_sequence(&["9"; 20]);
+        assert_eq!(calculator.display.chars().count(), MAX_INPUT_DIGITS);
     }
 }

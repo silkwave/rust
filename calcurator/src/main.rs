@@ -78,13 +78,50 @@ fn draw_key(
     }
 }
 
+fn dark_visuals() -> egui::Visuals {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = BLACK;
+    visuals.panel_fill = BLACK;
+    visuals.widgets.noninteractive.bg_fill = BLACK;
+    visuals
+}
+
+fn handle_keyboard(ctx: &egui::Context, calculator: &mut Calculator) {
+    let events = ctx.input(|input| input.events.clone());
+    for event in events {
+        match event {
+            egui::Event::Text(text) => {
+                for ch in text.chars() {
+                    let label = match ch {
+                        '0'..='9' | '.' | '%' | '=' => ch.to_string(),
+                        '+' => "+".to_owned(),
+                        '-' => "−".to_owned(),
+                        '*' | 'x' | 'X' => "×".to_owned(),
+                        '/' => "÷".to_owned(),
+                        _ => continue,
+                    };
+                    calculator.press(&label);
+                }
+            }
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.is_none() => match key {
+                egui::Key::Enter => calculator.press("="),
+                egui::Key::Escape | egui::Key::Delete => calculator.press("AC"),
+                egui::Key::Backspace => calculator.backspace(),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
 impl eframe::App for Calculator {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let mut visuals = egui::Visuals::dark();
-        visuals.window_fill = BLACK;
-        visuals.panel_fill = BLACK;
-        visuals.widgets.noninteractive.bg_fill = BLACK;
-        ctx.set_visuals(visuals);
+        handle_keyboard(ctx, self);
 
         egui::CentralPanel::default()
             .frame(
@@ -188,6 +225,9 @@ fn main() -> Result<(), eframe::Error> {
     eframe::run_native(
         "Calculator",
         options,
-        Box::new(|_creation_context| Ok(Box::<Calculator>::default())),
+        Box::new(|creation_context| {
+            creation_context.egui_ctx.set_visuals(dark_visuals());
+            Ok(Box::<Calculator>::default())
+        }),
     )
 }
