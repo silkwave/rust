@@ -52,10 +52,25 @@ impl Calculator {
         self.display.parse().unwrap_or(0.0)
     }
 
+    fn reset_state(&mut self) {
+        self.accumulator = None;
+        self.pending_operator = None;
+        self.repeat_operation = None;
+        self.starts_new_number = false;
+        self.just_calculated = false;
+        self.error = false;
+    }
+
+    fn set_result(&mut self, result: Option<f64>) -> bool {
+        let Some(result) = result else {
+            self.show_error();
+            return false;
+        };
+        self.display = Self::number_string(result);
+        true
+    }
+
     fn enter_digit(&mut self, digit: &str) {
-        if self.error {
-            self.clear();
-        }
         self.begin_new_number_if_needed();
         if self.display == "0" && digit != "." {
             self.display.clear();
@@ -69,35 +84,23 @@ impl Calculator {
             }
         }
         self.display.push_str(digit);
-        self.repeat_operation = None;
     }
 
     fn enter_operator(&mut self, operator: Operator) {
-        if self.error {
-            return;
-        }
         let current = self.value();
         // 연산자가 연속 입력되면 이전 계산을 먼저 처리해 왼쪽부터 계산합니다.
         if let (Some(left), Some(previous)) = (self.accumulator, self.pending_operator) {
-            if !self.starts_new_number {
-                let Some(result) = previous.apply(left, current) else {
-                    self.show_error();
-                    return;
-                };
-                self.display = Self::number_string(result);
+            if !self.starts_new_number && !self.set_result(previous.apply(left, current)) {
+                return;
             }
         }
         self.accumulator = Some(self.value());
         self.pending_operator = Some(operator);
         self.starts_new_number = true;
         self.just_calculated = false;
-        self.repeat_operation = None;
     }
 
     fn equals(&mut self) {
-        if self.error {
-            return;
-        }
         // 대기 중인 연산이 없으면 직전 연산을 반복합니다 (예: 5 + 2 = =).
         let operation = match (self.accumulator, self.pending_operator) {
             (Some(left), Some(operator)) => Some((operator, self.value(), left)),
@@ -108,11 +111,9 @@ impl Calculator {
         let Some((operator, right, left)) = operation else {
             return;
         };
-        let Some(result) = operator.apply(left, right) else {
-            self.show_error();
+        if !self.set_result(operator.apply(left, right)) {
             return;
-        };
-        self.display = Self::number_string(result);
+        }
         self.repeat_operation = Some((operator, right));
         self.accumulator = None;
         self.pending_operator = None;
@@ -121,40 +122,28 @@ impl Calculator {
     }
 
     fn percent(&mut self) {
-        if self.error {
-            return;
-        }
         let current = self.value();
         // 덧셈·뺄셈 중에는 기준값의 비율로, 그 외에는 입력값 자체의 비율로 봅니다.
         let value = match (self.accumulator, self.pending_operator) {
             (Some(left), Some(Operator::Add | Operator::Subtract)) => left * current / 100.0,
             _ => current / 100.0,
         };
-        if value.is_finite() {
-            self.display = Self::number_string(value);
-            self.starts_new_number = false;
-            self.repeat_operation = None;
-        } else {
-            self.show_error();
+        if !self.set_result(value.is_finite().then_some(value)) {
+            return;
         }
+        self.starts_new_number = false;
     }
 
     fn toggle_sign(&mut self) {
-        if self.error || self.value() == 0.0 {
+        if self.value() == 0.0 {
             return;
         }
-        self.display = Self::number_string(-self.value());
-        self.repeat_operation = None;
+        self.set_result(Some(-self.value()));
     }
 
     fn clear(&mut self) {
+        self.reset_state();
         self.display.clear();
-        self.accumulator = None;
-        self.pending_operator = None;
-        self.repeat_operation = None;
-        self.starts_new_number = false;
-        self.just_calculated = false;
-        self.error = false;
     }
 
     fn begin_new_number_if_needed(&mut self) {
@@ -166,12 +155,9 @@ impl Calculator {
     }
 
     fn show_error(&mut self) {
+        self.reset_state();
         self.display = "Error".to_owned();
-        self.accumulator = None;
-        self.pending_operator = None;
-        self.repeat_operation = None;
         self.starts_new_number = true;
-        self.just_calculated = false;
         self.error = true;
     }
 
@@ -194,9 +180,7 @@ impl Calculator {
         };
         // 화면에만 천 단위 구분 쉼표와 수학용 마이너스 기호를 적용합니다.
         let (sign, unsigned) = raw.strip_prefix('-').map_or(("", raw), |v| ("−", v));
-        let (mantissa, exponent) = unsigned
-            .split_once(|ch| ch == 'e' || ch == 'E')
-            .unwrap_or((unsigned, ""));
+        let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, ""));
         let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
         let mut grouped = String::with_capacity(raw.len() + raw.len() / 3);
         for (index, ch) in integer.chars().enumerate() {
@@ -218,17 +202,25 @@ impl Calculator {
 
     pub(crate) fn press(&mut self, label: &str) {
         if (label.len() == 1 && label.as_bytes()[0].is_ascii_digit()) || label == "." {
-            self.enter_digit(label);
-        } else if let Some(operator) = Operator::from_button(label) {
-            self.enter_operator(operator);
-        } else {
-            match label {
-                "=" => self.equals(),
-                "AC" | "C" => self.clear(),
-                "+/−" => self.toggle_sign(),
-                "%" => self.percent(),
-                _ => {}
+            if self.error {
+                self.clear();
             }
+            self.enter_digit(label);
+        } else if !self.error {
+            if let Some(operator) = Operator::from_button(label) {
+                self.enter_operator(operator);
+            } else {
+                match label {
+                    "=" => self.equals(),
+                    "AC" | "C" => self.clear(),
+                    "+/−" => self.toggle_sign(),
+                    "%" => self.percent(),
+                    _ => return,
+                }
+            }
+        }
+        if label != "=" {
+            self.repeat_operation = None;
         }
     }
 }

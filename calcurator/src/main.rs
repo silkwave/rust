@@ -58,6 +58,7 @@ fn draw_key(
     } else {
         label
     };
+    let button_size_vec = Vec2::new(button_width, button_size);
     let button = egui::Button::new(
         RichText::new(title)
             .size((button_size * 0.36).clamp(20.0, 34.0))
@@ -68,14 +69,11 @@ fn draw_key(
     .stroke(if is_zero {
         egui::Stroke::NONE
     } else {
-        egui::Stroke::new(1.0, BLACK)
+        egui::Stroke::new(1.0_f32, BLACK)
     })
-    .min_size(Vec2::new(button_width, button_size));
+    .min_size(button_size_vec);
 
-    if ui
-        .add_sized(Vec2::new(button_width, button_size), button)
-        .clicked()
-    {
+    if ui.add_sized(button_size_vec, button).clicked() {
         calculator.press(label);
     }
 }
@@ -98,11 +96,16 @@ impl eframe::App for Calculator {
                 // 창 크기에 맞춰 버튼과 간격을 계산해 화면 비율에 대응합니다.
                 let width = ui.available_width();
                 let height = ui.available_height();
+                let column_count = BUTTON_ROWS[0].len() as f32;
+                let row_count = BUTTON_ROWS.len() as f32;
+                let column_gaps = column_count - 1.0;
+                let row_gaps = row_count - 1.0;
                 let gap = (width * 0.025).clamp(8.0, 14.0);
-                let button_size = ((width - gap * 3.0) / 4.0)
-                    .min((height * 0.52 - gap * 4.0) / 5.0)
+                let button_size = ((width - gap * column_gaps) / column_count)
+                    .min((height * 0.52 - gap * row_gaps) / row_count)
                     .max(42.0);
-                let display_height = (height - (button_size * 5.0 + gap * 4.0)).max(0.0);
+                let keypad_height = button_size * row_count + gap * row_gaps;
+                let display_height = (height - keypad_height).max(0.0);
                 ui.allocate_ui_with_layout(
                     Vec2::new(width, display_height),
                     Layout::bottom_up(Align::Max),

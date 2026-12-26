@@ -1,8 +1,8 @@
-# calcurator
+# calculator
 
 Rust와 `eframe`/`egui`로 만든 데스크톱 계산기 애플리케이션입니다. 어두운 테마의 모바일 스타일 계산기 UI를 제공하며, Linux WSLg 환경에서의 안정적인 실행을 위한 X11 및 `wgpu` 백엔드 설정을 포함하고 있습니다.
 
-- 패키지명: `calcurator` (`Cargo.toml`, 버전 `0.1.0`, Rust edition `2021`)
+- 패키지명: `calculator` (`Cargo.toml`, 버전 `0.1.0`, Rust edition `2021`)
 - 창 제목: `Calculator` (`src/main.rs`)
 
 ---
@@ -114,7 +114,6 @@ UI와 완전히 분리된 `Operator` 열거형과 `Calculator` 구조체로 구�
    - `operator.is_some()` 조건을 추가해 `pending_operator`가 `None`이고 `starts_new_number`가 `true`일 때 `=` 버튼 및 숫자 버튼이 선택 상태로 오인되지 않도록 수정했습니다.
 
 ### 남은 참고 사항
-   - `Cargo.toml`의 패키지명 `calcurator`가 영문 철자(`calculator`)와 다릅니다.
    - UI는 `AC`/`C` 라벨을 구분해 표시하지만, 동작은 둘 다 전체 초기화(`clear`)로 동일합니다.
    - 키보드 입력이 아직 연결되어 있지 않아 마우스 클릭으로만 조작할 수 있습니다.
    - `eframe::App::update` 내에서 매 프레임 `ctx.set_visuals(visuals)`를 호출하고 있어, 초기화 시점(`run_native` 콜백)으로 옮기면 불필요한 반복 호출을 줄일 수 있습니다.
